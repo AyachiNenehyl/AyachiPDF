@@ -11,6 +11,7 @@
 
 - 项目主页（源码）：<https://github.com/AyachiNenehyl/AyachiPDF>
 - 免安装 Windows 版：前往 [Releases](https://github.com/AyachiNenehyl/AyachiPDF/releases) 下载 `AyachiPDF-win64-v1.6.0.zip`，解压后双击 `AyachiPDF编辑器.exe` 即可运行
+- 单文件版：同一 Release 下载 `AyachiPDF-win64-v1.6.0-singlefile.exe`，单个 exe 双击即用、无需解压（启动时需把内置运行环境解压到临时目录，首次启动比压缩包版慢几秒）
 - 开源许可证：[GNU AGPL-3.0](LICENSE)。第三方组件：PyMuPDF（AGPL-3.0）、PySide6 / Qt（LGPL-3.0）、pypdf（BSD-3-Clause）
 
 ## 1. 快速开始
