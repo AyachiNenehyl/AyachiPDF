@@ -323,6 +323,16 @@ def _draw_panel_toggle(p: QPainter) -> None:
     p.drawLine(QPointF(9, 4), QPointF(9, 20))
 
 
+def _draw_read(p: QPainter) -> None:
+    """仅阅读模式：眼睛轮廓 + 瞳孔。"""
+    path = QPainterPath()
+    path.moveTo(2.5, 12)
+    path.quadTo(12, 3.6, 21.5, 12)
+    path.quadTo(12, 20.4, 2.5, 12)
+    p.drawPath(path)
+    p.drawEllipse(QRectF(8.7, 8.7, 6.6, 6.6))
+
+
 def _draw_new(p: QPainter) -> None:
     path = QPainterPath()
     path.moveTo(5, 3)
@@ -373,6 +383,7 @@ _DRAWERS = {
     "thumbs": _draw_thumbs,
     "properties": _draw_properties,
     "select": _draw_select,
+    "read": _draw_read,
     "menu": _draw_menu,
     "panel_toggle": _draw_panel_toggle,
     "new": _draw_new,

@@ -9,9 +9,10 @@
 from __future__ import annotations
 
 import os
+import time
 
 import pymupdf
-from PySide6.QtCore import QEventLoop, QRectF, QSettings, QSize, Qt
+from PySide6.QtCore import QEvent, QEventLoop, QPointF, QRectF, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QCloseEvent, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -59,6 +60,7 @@ from pdf_editor.core.export import (
 from pdf_editor.core.search import SearchHit, search_document
 from pdf_editor.ui import dialogs
 from pdf_editor.ui import icons
+from pdf_editor.ui import reading
 from pdf_editor.ui import theme
 from pdf_editor.ui.page_view import MARGIN, PageView, ZOOM_MAX, ZOOM_MIN
 from pdf_editor.ui.layer_panel import LayerPanel
@@ -69,6 +71,18 @@ from pdf_editor.ui.tool_panel import AnnotationPanel, ToolOptionsPanel
 RECENT_LIMIT = 8
 DEFAULT_WIDTH = 1360
 DEFAULT_HEIGHT = 860
+
+# 仅阅读模式：鼠标静止后自动隐藏悬浮条与光标的时间、悬浮条距底边距离、顶部进度条高度
+READING_IDLE_MS = 2200
+READING_BAR_MARGIN = 22
+READING_PROGRESS_HEIGHT = 3
+READING_HINT_MS = 3600
+READING_TOGGLE_GUARD_S = 0.35
+READING_HINT_TEXT = (
+    "仅阅读模式 · Esc 或 F11 退出 · 按住拖动平移 · 滚轮或双指滑动翻页 · "
+    "捏合或 Ctrl+滚轮缩放 · 空格翻屏"
+)
+EDITABLE_TOOLS = ("select", "text", "edit_text", "highlight", "ink", "shape", "image", "note")
 
 
 class MainWindow(QMainWindow):
@@ -120,6 +134,14 @@ class MainWindow(QMainWindow):
         # 拖动吸附阈值（pt）
         self._snap_threshold: float = overlays.SNAP_THRESHOLD
 
+        # 仅阅读模式状态：是否处于阅读模式、退出前状态快照、是否由本模式切入全屏、阅读配色
+        self._reading_mode: bool = False
+        self._reading_fs_applied: bool = False
+        self._reading_prev: dict = {}
+        self._reading_fit_mode: str | None = None   # 阅读模式下的自适应缩放：width / page / None
+        self._reading_toggle_guard: float = 0.0     # 防止按住 F11 自动重复导致刚退出又进入
+        self._reading_theme: str = self._load_reading_theme()
+
         self._tool_actions: dict[str, QAction] = {}
         self._doc_actions: list[QAction] = []
 
@@ -168,6 +190,7 @@ class MainWindow(QMainWindow):
         right_panel.setStretchFactor(1, 2)
         right_panel.setSizes([480, 420])
         right_panel.setChildrenCollapsible(False)
+        self._right_panel = right_panel
 
         self._splitter = QSplitter(Qt.Horizontal)
         self._splitter.addWidget(self._thumbnails)
@@ -187,6 +210,18 @@ class MainWindow(QMainWindow):
         layout.setSpacing(0)
         layout.addWidget(self._splitter)
         self.setCentralWidget(container)
+        self._build_reading_chrome()
+
+    def _build_reading_chrome(self) -> None:
+        """创建仅阅读模式的悬浮控件（底部控制条 / 顶部进度条 / 进入提示）。"""
+        self._reading_bar = reading.ReadingBar(self)
+        self._reading_progress = reading.ReadingProgress(self)
+        self._reading_hint = reading.ReadingHint(self)
+        for widget in (self._reading_bar, self._reading_progress, self._reading_hint):
+            widget.hide()
+        self._reading_idle_timer = QTimer(self)
+        self._reading_idle_timer.setSingleShot(True)
+        self._reading_idle_timer.timeout.connect(self._on_reading_idle)
 
     def _build_welcome(self) -> QWidget:
         """空状态欢迎页：应用名、打开按钮、拖拽与快捷键提示、最近文件。"""
@@ -230,7 +265,8 @@ class MainWindow(QMainWindow):
 
         shortcut_hint = QLabel(
             "快捷键：Ctrl+O 打开　Ctrl+S 保存　Ctrl+Z 撤销　Ctrl+Y 重做<br/>"
-            "Ctrl+F 查找　Ctrl+滚轮 缩放　Ctrl+0 适应页面　Ctrl+1 适应宽度　Esc 取消当前工具"
+            "Ctrl+F 查找　Ctrl+滚轮 缩放　Ctrl+0 适应页面　Ctrl+1 适应宽度　Esc 取消当前工具<br/>"
+            "F11 仅阅读模式（全屏沉浸阅读，Esc 或 F11 退出）"
         )
         shortcut_hint.setObjectName("welcomeHint")
         shortcut_hint.setAlignment(Qt.AlignCenter)
@@ -349,6 +385,11 @@ class MainWindow(QMainWindow):
         self.act_fit_width = self._make_action("适应宽度", "fit_width", "Ctrl+1", "缩放到页面宽度与窗口匹配", handler=self.fit_width, register=False, icon_text="适宽")
         self.act_fit_page = self._make_action("适应页面", "fit_page", "Ctrl+0", "整页显示（完整适应窗口）", handler=self.fit_page, register=False, icon_text="适页")
         self.act_actual_size = self._make_action("实际大小", "actual_size", "Ctrl+2", "按 100% 显示", handler=self.actual_size, register=False, icon_text="实大")
+        self.act_reading = self._make_action(
+            "仅阅读模式", "read", "F11",
+            "仅阅读模式：全屏沉浸阅读，隐藏全部面板，只读防误触（F11 / Esc 退出）",
+            checkable=True, handler=self.toggle_reading_mode, icon_text="阅读",
+        )
         self.act_toggle_thumbs = self._make_action("显示缩略图", "thumbs", "F4", "显示 / 隐藏左侧缩略图面板", checkable=True,
                                                   handler=self.toggle_thumbnails, register=False, icon_text="缩略图")
         self.act_toggle_thumbs.setChecked(True)
@@ -410,6 +451,8 @@ class MainWindow(QMainWindow):
         page_menu.addAction(self.act_select_all_pages)
 
         view_menu = bar.addMenu("视图(&V)")
+        view_menu.addAction(self.act_reading)
+        view_menu.addSeparator()
         view_menu.addAction(self.act_zoom_in)
         view_menu.addAction(self.act_zoom_out)
         view_menu.addSeparator()
@@ -465,6 +508,8 @@ class MainWindow(QMainWindow):
         for action in (self.act_zoom_out, self.act_zoom_in, self.act_fit_width, self.act_fit_page,
                        self.act_actual_size):
             secondary.addAction(action)
+        secondary.addSeparator()
+        secondary.addAction(self.act_reading)
 
         self.addToolBar(Qt.TopToolBarArea, primary)
         self.addToolBarBreak(Qt.TopToolBarArea)
@@ -560,6 +605,24 @@ class MainWindow(QMainWindow):
         self._layers.moveDownRequested.connect(self._on_layer_move_down)
 
         self._properties.applyRequested.connect(self._on_property_apply)
+
+        # 仅阅读模式：画布锚点缩放 / 双击适宽整页 / 底部悬浮条 / 顶部进度条
+        self._page_view.zoomAtRequested.connect(self._on_zoom_at_requested)
+        self._page_view.doubleClicked.connect(self._on_reading_double_clicked)
+        self._page_view.verticalScrollBar().valueChanged.connect(self._update_reading_progress)
+        bar = self._reading_bar
+        bar.prevPageRequested.connect(self._on_reading_prev_page)
+        bar.nextPageRequested.connect(self._on_reading_next_page)
+        bar.zoomInRequested.connect(self.zoom_in)
+        bar.zoomOutRequested.connect(self.zoom_out)
+        bar.fitWidthRequested.connect(self.fit_width)
+        bar.fitPageRequested.connect(self.fit_page)
+        bar.themeChanged.connect(self._on_reading_theme_changed)
+        bar.searchSubmitted.connect(self._on_reading_search_submit)
+        bar.searchNextRequested.connect(self._on_search_next)
+        bar.searchPrevRequested.connect(self._on_search_prev)
+        bar.exitRequested.connect(self.exit_reading_mode)
+        bar.geometryHintChanged.connect(self._position_reading_chrome)
 
     # ==================================================================
     # 最近文件
@@ -661,6 +724,7 @@ class MainWindow(QMainWindow):
             self._page_spin.setRange(1, 1)
             self._page_total_label.setText("/ 共 0 页")
         self._zoom_label.setText(f"缩放 {int(round(self._zoom * 100))}%")
+        self._update_reading_bar()
         # 有文档时不在此处覆盖状态栏：各操作处理器会写入“已旋转 / 已删除 / 已添加水印”等
         # 反馈，随后调用 _after_document_changed() → _update_ui_state() 不能把它冲掉。
         if not opened:
@@ -797,9 +861,11 @@ class MainWindow(QMainWindow):
         self._page_view.set_document(self.document)
         self._thumbnails.set_document(self.document, self._current_page)
         self._page_view.set_current_page(self._current_page)
-        self._zoom = self._compute_fit_width()
+        self._zoom = self._compute_reading_fit_width() if self._reading_mode else self._compute_fit_width()
         self._page_view.set_zoom(self._zoom)
-        self._page_view.set_tool(self._tool if self._tool in ("select", "text", "edit_text", "highlight", "ink", "shape", "image", "note") else "select")
+        if self._reading_mode:
+            self._reading_fit_mode = "width"
+        self._page_view.set_tool(self._canvas_tool(self._tool))
         self._set_tool(self._tool)
         self._refresh_annotations()
         self._refresh_layers()
@@ -908,6 +974,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         """退出前确认保存。"""
+        if self._reading_mode:
+            # 先退出仅阅读模式（恢复窗口 / 界面框架 / 全屏），再走保存确认
+            self.exit_reading_mode()
         if not self._confirm_discard():
             event.ignore()
             return
@@ -1089,9 +1158,13 @@ class MainWindow(QMainWindow):
         self._syncing = False
         self._thumbnails.set_current_page(self._current_page)
         self._refresh_layers()
+        self._update_reading_bar()
 
     def _on_canvas_page_clicked(self, page_index: int) -> None:
-        """浏览模式下点击页面 → 把该页设为当前页。"""
+        """浏览模式 / 阅读模式点击页面 → 把该页设为当前页。"""
+        if self._reading_mode:
+            # 点击页面把键盘焦点从悬浮条查找框还给页面（不打断阅读）
+            self._page_view.setFocus()
         if page_index < 0:
             return
         self._page_view.set_current_page(page_index)
@@ -1122,28 +1195,59 @@ class MainWindow(QMainWindow):
         self._refresh_layers()
 
     def _on_zoom_requested(self, delta: int) -> None:
-        """Ctrl+滚轮缩放请求。"""
+        """Ctrl+滚轮缩放请求（非阅读模式：按当前页相对位置锚定）。"""
         if not self.document.is_open:
             return
         factor = 1.15 if delta > 0 else 1.0 / 1.15
         self._set_zoom(self._zoom * factor)
 
-    def _set_zoom(self, zoom: float) -> None:
-        """设置缩放比例并刷新显示。"""
+    def _on_zoom_at_requested(self, factor: float, anchor) -> None:
+        """以视口内锚点缩放（阅读模式 Ctrl+滚轮 / 触控板捏合）。"""
+        if not self.document.is_open:
+            return
+        self._set_zoom(self._zoom * float(factor), anchor=anchor)
+
+    def _set_zoom(self, zoom: float, anchor=None, keep_fit: bool = False) -> None:
+        """设置缩放比例并刷新显示。
+
+        Args:
+            zoom: 目标缩放倍数。
+            anchor: 可选视口内锚点（阅读模式以光标 / 视口中心为锚缩放）。
+            keep_fit: 保留阅读模式的自适应缩放状态（窗口尺寸变化重新适配时用）。
+        """
         if not self.document.is_open:
             return
         value = max(ZOOM_MIN, min(ZOOM_MAX, float(zoom)))
         self._zoom = value
-        self._page_view.set_zoom(value)
+        if anchor is not None:
+            self._page_view.set_zoom(value, anchor=anchor)
+        else:
+            self._page_view.set_zoom(value)
         self._zoom_label.setText(f"缩放 {int(round(value * 100))}%")
+        if self._reading_mode and not keep_fit:
+            self._reading_fit_mode = None
+        if hasattr(self, "_reading_bar"):
+            self._reading_bar.set_zoom(int(round(value * 100)))
+
+    def _viewport_center(self) -> QPointF:
+        """页面视图视口中心（视口坐标）。"""
+        viewport = self._page_view.viewport()
+        return QPointF(viewport.width() / 2.0, viewport.height() / 2.0)
+
+    def _zoom_step(self, factor: float) -> None:
+        """按倍数缩放：阅读模式下以视口中心为锚点，常规模式保持原行为。"""
+        if self._reading_mode:
+            self._set_zoom(self._zoom * factor, anchor=self._viewport_center())
+        else:
+            self._set_zoom(self._zoom * factor)
 
     def zoom_in(self) -> None:
         """放大一级。"""
-        self._set_zoom(self._zoom * 1.25)
+        self._zoom_step(1.25)
 
     def zoom_out(self) -> None:
         """缩小一级。"""
-        self._set_zoom(self._zoom / 1.25)
+        self._zoom_step(1.0 / 1.25)
 
     def _compute_fit_width(self) -> float:
         """计算“适应宽度”的缩放倍数。"""
@@ -1156,17 +1260,60 @@ class MainWindow(QMainWindow):
         available = max(120.0, self._page_view.viewport_width() - 2 * MARGIN - 18)
         return max(ZOOM_MIN, min(ZOOM_MAX, available / max(1.0, width)))
 
+    def _reading_viewport_size(self) -> tuple[float, float]:
+        """仅阅读模式（无侧栏 / 工具栏）下页面视图可用宽高的估算。
+
+        进入阅读模式 / 切入全屏的瞬间布局可能尚未完成，直接用窗口客户区尺寸估算，
+        避免“适应宽度”按旧视口宽度算出偏小的缩放。
+        """
+        return (max(160.0, float(self.width()) - 12.0), max(160.0, float(self.height())))
+
+    def _compute_reading_fit_width(self) -> float:
+        """阅读模式“适应宽度”缩放（按全窗宽估算）。"""
+        if not self.document.is_open:
+            return 1.0
+        try:
+            width, _height = self.document.page_size(self._current_page)
+        except PdfError:
+            return 1.0
+        available_w, _available_h = self._reading_viewport_size()
+        available = max(120.0, available_w - 2 * MARGIN - 18.0)
+        return max(ZOOM_MIN, min(ZOOM_MAX, available / max(1.0, width)))
+
+    def _compute_reading_fit_page(self) -> float:
+        """阅读模式“整页适应”缩放（按全窗尺寸估算）。"""
+        if not self.document.is_open:
+            return 1.0
+        try:
+            width, height = self.document.page_size(self._current_page)
+        except PdfError:
+            return 1.0
+        available_w, available_h = self._reading_viewport_size()
+        fit_w = max(120.0, available_w - 2 * MARGIN - 18.0) / max(1.0, width)
+        fit_h = max(120.0, available_h - 2 * MARGIN - 18.0) / max(1.0, height)
+        return max(ZOOM_MIN, min(ZOOM_MAX, min(fit_w, fit_h)))
+
     def fit_width(self) -> None:
         """适应宽度。"""
         if not self.document.is_open:
             return
-        self._set_zoom(self._compute_fit_width())
+        if self._reading_mode:
+            self._set_zoom(self._compute_reading_fit_width())
+            self._reading_fit_mode = "width"
+        else:
+            self._set_zoom(self._compute_fit_width())
         self._page_view.goto_page(self._current_page)
         self._set_status("已适应宽度")
 
     def fit_page(self) -> None:
         """适应页面（整页可见）。"""
         if not self.document.is_open:
+            return
+        if self._reading_mode:
+            self._set_zoom(self._compute_reading_fit_page())
+            self._reading_fit_mode = "page"
+            self._page_view.goto_page(self._current_page)
+            self._set_status("已适应页面")
             return
         try:
             width, height = self.document.page_size(self._current_page)
@@ -1188,16 +1335,408 @@ class MainWindow(QMainWindow):
 
     def toggle_thumbnails(self) -> None:
         """显示 / 隐藏左侧缩略图面板。"""
+        if self._reading_mode:
+            # 仅阅读模式下面板整体隐藏：还原进入前的勾选状态，退出时再按该状态恢复显示
+            self.act_toggle_thumbs.setChecked(bool(self._reading_prev.get("thumbs_checked", True)))
+            return
         visible = self.act_toggle_thumbs.isChecked()
         self._thumbnails.setVisible(visible)
         if visible:
             self._thumbnails.setMinimumWidth(180)
 
     # ==================================================================
+    # 仅阅读模式（F11）：隐藏界面框架 + 全屏 + 只读防误触 + 触控板友好手势
+    # ==================================================================
+    def _load_reading_theme(self) -> str:
+        """读取上次使用的阅读配色（未知 / 缺失时回退原色）。"""
+        value = str(self._settings.value("reading_theme", reading.DEFAULT_THEME) or "")
+        return value if reading.is_valid_theme(value) else reading.DEFAULT_THEME
+
+    def is_reading_mode(self) -> bool:
+        """当前是否处于仅阅读模式。"""
+        return self._reading_mode
+
+    def toggle_reading_mode(self) -> None:
+        """F11 / 工具栏按钮 / 菜单：进入或退出仅阅读模式。"""
+        if self._reading_mode:
+            self.exit_reading_mode()
+            return
+        if time.monotonic() - self._reading_toggle_guard < READING_TOGGLE_GUARD_S:
+            # 按住 F11 的按键自动重复：刚退出后立刻又触发进入，直接忽略并还原勾选
+            self.act_reading.setChecked(False)
+            return
+        if not self.document.is_open:
+            self.act_reading.setChecked(False)
+            self._set_status("请先打开一个 PDF 文件")
+            return
+        if not self.enter_reading_mode():
+            self.act_reading.setChecked(False)
+
+    def enter_reading_mode(self, *, fullscreen: bool = True) -> bool:
+        """进入仅阅读模式。
+
+        效果：隐藏菜单栏 / 工具栏 / 缩略图 / 右侧面板 / 状态栏，画布铺满窗口并保持
+        只读（工具强制为阅读工具，不能选中 / 拖动 / 删除 / 编辑对象），默认适应宽度；
+        全屏并显示底部悬浮控制条与顶部阅读进度条；启用平滑滚动、触控板平移与锚点缩放。
+
+        Args:
+            fullscreen: 是否切入全屏（窗口未显示时自动跳过，便于测试）。
+
+        Returns:
+            是否成功进入（未打开文档或已在阅读模式返回 ``False``）。
+        """
+        if self._reading_mode or not self.document.is_open:
+            self.act_reading.setChecked(self._reading_mode)
+            return False
+        # 先结束任何进行中的编辑手势并清空选区，避免带着选中框进入只读模式
+        if self._live_drag_active:
+            self._abort_live_drag()
+        if self._live_resize_active:
+            self._abort_live_resize()
+        if self._selected_objects:
+            self._apply_object_selection([])
+        prev_tool = self._tool if self._tool in EDITABLE_TOOLS else "select"
+        self._reading_prev = {
+            "tool": prev_tool,
+            "zoom": self._zoom,
+            "page": self._current_page,
+            "splitter": self._splitter.sizes(),
+            "thumbs_checked": bool(self.act_toggle_thumbs.isChecked()),
+            "maximized": bool(self.isMaximized()),
+            "geometry": self.geometry(),
+        }
+        self._reading_mode = True
+        self.act_reading.setChecked(True)
+        # 隐藏常规界面框架，把整个窗口留给页面
+        self._set_regular_chrome_visible(False)
+        # 只读阅读工具 + 阅读配色 + 平滑滚动 / 拖动平移
+        self._page_view.set_reading(True)
+        self._page_view.set_theme(self._reading_theme)
+        self._set_tool("read")
+        # 阅读模式默认适应宽度（全屏后的 resize 事件会按新窗口宽度再次自适应）
+        self._reading_fit_mode = "width"
+        self._set_zoom(self._compute_reading_fit_width(), keep_fit=True)
+        self._page_view.goto_page(self._current_page)
+        # 全屏沉浸（已全屏或窗口不可见时保持原状）
+        self._reading_fs_applied = False
+        if fullscreen and self.isVisible() and not self.isFullScreen():
+            self.showFullScreen()
+            self._reading_fs_applied = True
+        # 悬浮控件
+        self._reading_bar.set_document_name(self.document.file_name)
+        self._reading_bar.set_theme(self._reading_theme)
+        self._update_reading_bar()
+        self._reading_progress.set_progress(0.0)
+        self._reading_bar.show()
+        self._reading_bar.raise_()
+        self._reading_progress.show()
+        self._reading_progress.raise_()
+        self._position_reading_chrome()
+        self._reading_hint.show_message(READING_HINT_TEXT, READING_HINT_MS)
+        self._position_reading_chrome()
+        self._update_reading_progress()
+        # 应用级事件过滤：只读按键拦截 + 鼠标活动感知（自动隐藏悬浮条 / 光标）
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+        self._reading_idle_timer.start(READING_IDLE_MS)
+        self._page_view.setFocus()
+        self._set_status("仅阅读模式：按 Esc 或 F11 退出")
+        return True
+
+    def exit_reading_mode(self) -> None:
+        """退出仅阅读模式：恢复窗口框架、工具、缩放与光标。"""
+        if not self._reading_mode:
+            self.act_reading.setChecked(False)
+            return
+        self._reading_mode = False
+        self._reading_toggle_guard = time.monotonic()
+        prev = dict(self._reading_prev or {})
+        self._reading_prev = {}
+        self._reading_fit_mode = None
+        # 停止定时器 / 移除事件过滤 / 隐藏浮层 / 恢复光标
+        self._reading_idle_timer.stop()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        self._reading_hint.dismiss()
+        self._reading_progress.hide()
+        self._reading_bar.hide()
+        self._page_view.set_cursor_hidden(False)
+        self._page_view.set_reading(False)
+        self._page_view.set_theme(None)
+        # 恢复窗口状态（本模式切入的全屏 → 原来的最大化 / 普通窗口几何）
+        if self._reading_fs_applied:
+            self._reading_fs_applied = False
+            self.showNormal()
+            if prev.get("maximized"):
+                self.showMaximized()
+            else:
+                geometry = prev.get("geometry")
+                if geometry is not None:
+                    self.setGeometry(geometry)
+        # 恢复界面框架与分割比例
+        self._set_regular_chrome_visible(True)
+        sizes = prev.get("splitter")
+        if sizes:
+            self._splitter.setSizes([int(v) for v in sizes])
+        # 恢复进入前的工具与缩放
+        self._set_tool(str(prev.get("tool", "select")))
+        self._set_zoom(float(prev.get("zoom", 1.0) or 1.0))
+        self._page_view.goto_page(self._current_page)
+        self.act_reading.setChecked(False)
+        self._position_reading_chrome()
+        self._page_view.setFocus()
+        self._set_status("已退出仅阅读模式")
+
+    def _set_regular_chrome_visible(self, visible: bool) -> None:
+        """显示 / 隐藏常规界面框架（菜单栏、工具栏、状态栏、右侧面板、缩略图栏）。"""
+        visible = bool(visible)
+        self.menuBar().setVisible(visible)
+        for toolbar in self._toolbars:
+            toolbar.setVisible(visible)
+        self.statusBar().setVisible(visible)
+        self._right_panel.setVisible(visible)
+        self._thumbnails.setVisible(visible and bool(self.act_toggle_thumbs.isChecked()))
+
+    def _update_reading_bar(self, *_args) -> None:
+        """同步底部悬浮条的页码、缩放与文件名。"""
+        if not hasattr(self, "_reading_bar"):
+            return
+        if self.document.is_open:
+            self._reading_bar.set_page(self._current_page, self.document.page_count)
+            self._reading_bar.set_document_name(self.document.file_name)
+        else:
+            self._reading_bar.set_page(0, 0)
+        self._reading_bar.set_zoom(int(round(self._zoom * 100)))
+
+    def _update_reading_progress(self, *_args) -> None:
+        """按垂直滚动位置刷新顶部阅读进度条（仅阅读模式）。"""
+        if not hasattr(self, "_reading_progress") or not self._reading_mode:
+            return
+        if not self.document.is_open:
+            return
+        vbar = self._page_view.verticalScrollBar()
+        maximum = vbar.maximum()
+        progress = 1.0 if maximum <= 0 else max(0.0, min(1.0, vbar.value() / float(maximum)))
+        self._reading_progress.set_progress(progress)
+
+    def _position_reading_chrome(self, *_args) -> None:
+        """把进度条 / 悬浮条 / 提示条摆到窗口的合适位置（居中于底部 / 顶部）。"""
+        if not hasattr(self, "_reading_bar"):
+            return
+        width = max(1, self.width())
+        height = max(1, self.height())
+        self._reading_progress.setGeometry(0, 0, width, READING_PROGRESS_HEIGHT)
+        self._reading_bar.adjustSize()
+        bar_w = self._reading_bar.width()
+        bar_h = self._reading_bar.height()
+        self._reading_bar.move(max(6, (width - bar_w) // 2), max(6, height - bar_h - READING_BAR_MARGIN))
+        self._reading_hint.adjustSize()
+        hint_w = self._reading_hint.width()
+        self._reading_hint.move(max(6, (width - hint_w) // 2), 28)
+
+    def _show_reading_bar(self) -> None:
+        """显示底部悬浮条并保持置顶。"""
+        if not self._reading_bar.isVisible():
+            self._position_reading_chrome()
+            self._reading_bar.show()
+        self._reading_bar.raise_()
+
+    def _on_reading_activity(self) -> None:
+        """鼠标活动：显示悬浮条、恢复光标并重新计时自动隐藏。"""
+        if not self._reading_mode:
+            return
+        self._show_reading_bar()
+        self._page_view.set_cursor_hidden(False)
+        self._reading_idle_timer.start(READING_IDLE_MS)
+
+    def _on_reading_idle(self) -> None:
+        """鼠标静止超时：隐藏悬浮条与光标（查找框聚焦 / 悬停悬浮条 / 弹出菜单时保持显示）。"""
+        if not self._reading_mode:
+            return
+        if (
+            self._reading_bar.search_has_focus()
+            or self._reading_bar.underMouse()
+            or QApplication.activePopupWidget() is not None
+        ):
+            self._reading_idle_timer.start(READING_IDLE_MS)
+            return
+        if self._reading_bar.isVisible():
+            self._reading_bar.hide()
+        self._page_view.set_cursor_hidden(True)
+
+    def _on_reading_theme_changed(self, key: str) -> None:
+        """悬浮条切换页面配色：应用并记住（下次进入阅读模式沿用）。"""
+        theme_obj = reading.get_theme(key)
+        self._reading_theme = theme_obj.key
+        self._settings.setValue("reading_theme", self._reading_theme)
+        if self._reading_mode:
+            self._page_view.set_theme(self._reading_theme)
+            self._reading_bar.set_theme(self._reading_theme)
+        self._page_view.setFocus()
+
+    def _on_reading_prev_page(self) -> None:
+        """悬浮条上一页按钮。"""
+        self.goto_page(self._current_page - 1)
+
+    def _on_reading_next_page(self) -> None:
+        """悬浮条下一页按钮。"""
+        self.goto_page(self._current_page + 1)
+
+    def _on_reading_double_clicked(self) -> None:
+        """阅读模式双击页面：在“适应宽度 / 整页”间切换（当前已是整页时回到适应宽度）。"""
+        if not self._reading_mode:
+            return
+        if self._reading_fit_mode == "width":
+            self.fit_page()
+        else:
+            self.fit_width()
+
+    def _reading_scroll_screen(self, direction: int) -> None:
+        """阅读模式翻一屏（正数向下，负数向上），平滑滚动 86% 视口高度。"""
+        viewport_height = self._page_view.page_viewport_height()
+        step = max(80, int(viewport_height * 0.86))
+        self._page_view.scroll_smooth_by(0.0, float(direction * step))
+
+    def _handle_reading_key(self, event, watched=None) -> bool:
+        """阅读模式键盘处理：返回 ``True`` 表示已消费（不再向下传递）。
+
+        映射：
+        - Esc 退出阅读（查找框内先清空查找）；F11 退出阅读；
+        - Ctrl+F 聚焦悬浮条查找框；空格 / PageDown / PageUp 平滑翻屏（Shift+空格向上）；
+        - Home / End 首页 / 末页；← → 上一页 / 下一页（放大可横向滚动时改为横向平滑滚动）；
+        - ↑ ↓ 小幅平滑滚动；+ / - 以视口中心缩放；Ctrl+0/1/2 整页 / 适宽 / 100%；
+        - 只读保护：屏蔽 Ctrl+Z / Ctrl+Y / Delete / Backspace 与可打印字符输入。
+        """
+        if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
+            return False
+        key = int(event.key())
+        modifiers = event.modifiers()
+        ctrl = bool(modifiers & Qt.ControlModifier)
+        shift = bool(modifiers & Qt.ShiftModifier)
+        alt = bool(modifiers & Qt.AltModifier)
+        bar = self._reading_bar
+        in_search = bar.owns_search_widget(watched) or bar.search_has_focus()
+        if key == Qt.Key_Escape:
+            if in_search:
+                if bar.search_text():
+                    bar.clear_search_text()
+                    self._on_search_requested("")
+                self._page_view.setFocus()
+                return True
+            self.exit_reading_mode()
+            return True
+        if key == Qt.Key_F11:
+            if event.isAutoRepeat():
+                return True
+            self.exit_reading_mode()
+            return True
+        if in_search:
+            # 查找框内的输入 / 回车 / 方向键交给输入框自身处理
+            return False
+        if ctrl and key == Qt.Key_F:
+            self.focus_search()
+            return True
+        if ctrl and key in (Qt.Key_Z, Qt.Key_Y):
+            return True  # 只读：屏蔽撤销 / 重做
+        if ctrl and key in (Qt.Key_0, Qt.Key_1, Qt.Key_2):
+            if key == Qt.Key_0:
+                self.fit_page()
+            elif key == Qt.Key_1:
+                self.fit_width()
+            else:
+                self.actual_size()
+            return True
+        if key in (Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus, Qt.Key_Underscore):
+            if key in (Qt.Key_Plus, Qt.Key_Equal):
+                self.zoom_in()
+            else:
+                self.zoom_out()
+            return True
+        if key == Qt.Key_PageDown or (key == Qt.Key_Space and not shift):
+            self._reading_scroll_screen(1)
+            return True
+        if key == Qt.Key_PageUp or (key == Qt.Key_Space and shift):
+            self._reading_scroll_screen(-1)
+            return True
+        if key == Qt.Key_Home:
+            self.goto_page(0)
+            return True
+        if key == Qt.Key_End:
+            self.goto_page(self.document.page_count - 1)
+            return True
+        if key == Qt.Key_Down:
+            self._page_view.scroll_smooth_by(0.0, 90.0)
+            return True
+        if key == Qt.Key_Up:
+            self._page_view.scroll_smooth_by(0.0, -90.0)
+            return True
+        if key in (Qt.Key_Right, Qt.Key_Left):
+            direction = 1 if key == Qt.Key_Right else -1
+            if self._page_view.horizontalScrollBar().maximum() > 0:
+                self._page_view.scroll_smooth_by(direction * 80.0, 0.0)
+            else:
+                self.goto_page(self._current_page + direction)
+            return True
+        if key in (Qt.Key_Delete, Qt.Key_Backspace):
+            return True  # 只读：屏蔽删除
+        if not ctrl and not alt:
+            text = event.text() or ""
+            if text and text.isprintable():
+                return True  # 只读：吞掉普通字符，避免误触隐藏控件的助记键
+        return False
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt 命名
+        """仅阅读模式的应用级事件过滤：按键只读映射 + 任意鼠标移动唤醒悬浮条。"""
+        if not self._reading_mode:
+            return super().eventFilter(watched, event)
+        event_type = event.type()
+        if event_type == QEvent.KeyPress:
+            return True if self._handle_reading_key(event, watched) else False
+        if event_type in (QEvent.MouseMove, QEvent.MouseButtonPress):
+            self._on_reading_activity()
+            return False
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        """窗口尺寸变化：重新居中阅读浮层；阅读模式下按自适应模式重新适配页面。"""
+        super().resizeEvent(event)
+        self._position_reading_chrome()
+        if self._reading_mode and self._reading_fit_mode and self.document.is_open:
+            QTimer.singleShot(0, self._refit_reading_after_resize)
+
+    def _refit_reading_after_resize(self) -> None:
+        """全屏 / 拖动窗口后，按当前自适应模式（适宽 / 整页）重新计算缩放。"""
+        if not self._reading_mode or not self.document.is_open:
+            return
+        mode = self._reading_fit_mode
+        if mode == "width":
+            zoom = self._compute_reading_fit_width()
+        elif mode == "page":
+            zoom = self._compute_reading_fit_page()
+        else:
+            return
+        if abs(zoom - self._zoom) < 0.002:
+            return
+        self._set_zoom(zoom, keep_fit=True)
+
+    # ==================================================================
     # 工具切换
     # ==================================================================
+    def _canvas_tool(self, tool: str) -> str:
+        """主窗口工具名 → 画布工具名（仅阅读模式强制只读阅读工具）。"""
+        if self._reading_mode or tool == "read":
+            return "read"
+        return tool if tool in EDITABLE_TOOLS else "select"
+
     def _set_tool(self, tool: str) -> None:
-        """切换当前工具（面板页 + 画布鼠标行为）。"""
+        """切换当前工具（面板页 + 画布鼠标行为）。
+
+        仅阅读模式下禁止切换编辑工具：任何非 ``read`` 请求都收敛为 ``read``（只读防误触）。
+        """
+        if self._reading_mode and tool != "read":
+            tool = "read"
         if self._live_drag_active:
             # 拖动对象过程中切换工具：先放弃这次拖动（回到原位，不留撤销记录）
             self._abort_live_drag()
@@ -1208,7 +1747,7 @@ class MainWindow(QMainWindow):
             self._apply_object_selection([])
         self._tool = tool
         self._tools.set_tool(tool)
-        canvas_tool = tool if tool in ("select", "text", "edit_text", "highlight", "ink", "shape", "image", "note") else "select"
+        canvas_tool = self._canvas_tool(tool)
         shape_kind = "rect"
         if canvas_tool == "shape":
             shape_kind = str(self._tools.settings("shape").get("kind", "rect"))
@@ -1235,6 +1774,7 @@ class MainWindow(QMainWindow):
             "image": "图片工具 —— 点击按原尺寸放置，或拖拽指定区域",
             "note": "便签工具 —— 在页面上点击放置便签",
             "edit_text": "编辑文字 —— 点击页面上的文字行修改原内容",
+            "read": "仅阅读 —— 只读模式：按住拖动平移，滚轮 / 空格翻页，捏合或 Ctrl+滚轮缩放",
             "watermark": "水印设置",
             "search": "查找",
         }
@@ -2723,9 +3263,14 @@ class MainWindow(QMainWindow):
     # 查找
     # ==================================================================
     def focus_search(self) -> None:
-        """打开查找面板并聚焦输入框。"""
+        """打开查找面板并聚焦输入框（仅阅读模式下聚焦悬浮条查找框）。"""
         if not self.document.is_open:
             dialogs.warn(self, "提示", "请先打开一个 PDF 文件")
+            return
+        if self._reading_mode:
+            self._show_reading_bar()
+            self._reading_bar.focus_search()
+            self._reading_idle_timer.start(READING_IDLE_MS)
             return
         self._set_tool("search")
         self._tools.focus_search()
@@ -2738,6 +3283,37 @@ class MainWindow(QMainWindow):
         self._tools.set_search_count(0, 0)
         if hasattr(self, "_page_view"):
             self._page_view.set_search_highlights({}, None)
+        if hasattr(self, "_reading_bar"):
+            self._reading_bar.set_search_text("")
+            self._reading_bar.set_search_count(-1, 0, query="")
+
+    def _sync_reading_search_count(self, query: str | None = None) -> None:
+        """把查找计数同步到只阅读悬浮条（无关键词时隐藏计数区）。"""
+        if not hasattr(self, "_reading_bar"):
+            return
+        term = self._search_term if query is None else str(query or "")
+        if self._search_hits and self._search_term:
+            self._reading_bar.set_search_count(
+                self._search_index, len(self._search_hits), self._search_term
+            )
+        else:
+            self._reading_bar.set_search_count(-1, 0, query=term)
+
+    def _on_reading_search_submit(self, text: str, shift: bool) -> None:
+        """阅读模式悬浮条查找框回车：新关键词查找；同关键词回车下一处 / Shift+回车上一处。"""
+        if not self.document.is_open:
+            return
+        term = (text or "").strip()
+        if not term:
+            self._on_search_requested("")
+            return
+        if term == self._search_term and self._search_hits:
+            if shift:
+                self._on_search_prev()
+            else:
+                self._on_search_next()
+            return
+        self._on_search_requested(term)
 
     def _on_search_requested(self, term: str) -> None:
         """查找请求（回车 / 输入变化）。"""
@@ -2763,6 +3339,7 @@ class MainWindow(QMainWindow):
             self._search_index = -1
             self._page_view.set_search_highlights({}, None)
             self._tools.set_search_count(0, 0)
+            self._sync_reading_search_count(keyword)
             self._set_status(f"未找到“{keyword}”")
             return
         if advance:
@@ -2784,6 +3361,7 @@ class MainWindow(QMainWindow):
             active = (hit.page_index, QRectF(hit.rect[0], hit.rect[1], hit.rect[2] - hit.rect[0], hit.rect[3] - hit.rect[1]))
         self._page_view.set_search_highlights(by_page, active)
         self._tools.set_search_count(self._search_index, len(self._search_hits))
+        self._sync_reading_search_count()
         if active is not None:
             self._ensure_hit_visible(self._search_hits[self._search_index])
 

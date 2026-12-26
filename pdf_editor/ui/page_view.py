@@ -13,14 +13,14 @@ from __future__ import annotations
 
 from collections import OrderedDict
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QScrollArea, QWidget
 
 from pdf_editor.core import overlays
 from pdf_editor.core import text_edit
 from pdf_editor.core.document import PdfDocument
-from pdf_editor.ui import theme
+from pdf_editor.ui import reading, theme
 
 ZOOM_MIN = 0.25
 ZOOM_MAX = 4.0
@@ -50,6 +50,14 @@ TOOL_SHAPE = "shape"
 TOOL_IMAGE = "image"
 TOOL_NOTE = "note"
 TOOL_EDIT_TEXT = "edit_text"
+TOOL_READ = "read"
+
+# 仅阅读模式：平滑滚动 / 触控板参数
+SMOOTH_INTERVAL_MS = 16        # 约 60fps 的缓动步进
+SMOOTH_EASE = 0.34             # 每步向目标靠近的比例（指数缓出）
+SMOOTH_SNAP = 1.0              # 剩余距离不超过该值直接到位（像素）
+SMOOTH_STEP_EPS = 0.75         # 单步位移不足 1px 时直接收敛，避免取整原地踏步
+WHEEL_STEP = 112.0             # 鼠标滚轮一格滚动的逻辑像素（触控板按比例换算）
 
 
 class _PagesCanvas(QWidget):
@@ -72,6 +80,14 @@ class _PagesCanvas(QWidget):
         self._active_search: tuple[int, QRectF] | None = None
         self._tool: str = TOOL_SELECT
         self._shape_kind: str = "rect"
+        # 仅阅读模式：页面配色（None = 正常编辑外观）与交互状态
+        self._reading: bool = False
+        self._reading_theme: reading.ReadingTheme | None = None
+        self._cursor_hidden: bool = False
+        # 阅读模式拖动平移状态（用全局坐标算位移：画布随滚动移动，画布局部坐标会回弹）
+        self._pan_active: bool = False
+        self._pan_last_global: QPointF | None = None
+        self._pan_moved: bool = False
 
         # 拖拽状态
         self._drag_page: int = -1
@@ -174,6 +190,7 @@ class _PagesCanvas(QWidget):
             return
         zoom = self._zoom
         viewport_width = max(200, self._view.viewport().width())
+        viewport_height = max(200, self._view.viewport().height())
         widths = [w * zoom for w, _h in sizes]
         content_width = max(viewport_width, max(widths) + 2.0 * MARGIN)
         rects: list[QRectF] = []
@@ -183,7 +200,8 @@ class _PagesCanvas(QWidget):
             x = (content_width - pw) / 2.0
             rects.append(QRectF(x, y, pw, ph))
             y += ph + PAGE_GAP
-        total_height = max(1.0, y - PAGE_GAP + MARGIN)
+        # 画布至少铺满视口：阅读配色（如夜间深色）时页面外空白也统一着色，不露浅色底
+        total_height = max(float(viewport_height), max(1.0, y - PAGE_GAP + MARGIN))
         self._rects = rects
         self.setFixedSize(QSize(int(round(content_width)), int(round(total_height))))
         self.update()
@@ -216,10 +234,136 @@ class _PagesCanvas(QWidget):
         self._shape_kind = shape_kind
         self._shift_down = False
         self._set_hover("none")
-        self.setCursor(Qt.CrossCursor if tool != TOOL_SELECT else Qt.ArrowCursor)
         self._reset_drag()
         self._reset_object_gesture()
+        self._apply_tool_cursor()
         self.update()
+
+    # ------------------------------------------------------------------
+    # 仅阅读模式：页面配色 / 平移光标 / 触控板手势
+    # ------------------------------------------------------------------
+    def set_reading(self, enabled: bool) -> None:
+        """进入 / 退出阅读交互（只影响手势与光标，不改变文档）。"""
+        self._reading = bool(enabled)
+        self._reset_pan()
+        if not enabled:
+            self._cursor_hidden = False
+        self._apply_tool_cursor()
+        self.update()
+
+    def set_reading_theme(self, name: str | None) -> None:
+        """设置阅读页面配色（``None`` 恢复常规编辑外观）；配色变化需重建像素缓存。"""
+        theme_obj = reading.get_theme(name) if name else None
+        if theme_obj == self._reading_theme:
+            return
+        self._reading_theme = theme_obj
+        self._cache.clear()
+        self._cache_revision = -1
+        self.update()
+
+    def reading_theme(self) -> reading.ReadingTheme | None:
+        """当前阅读配色（非阅读模式为 ``None``）。"""
+        return self._reading_theme
+
+    def set_cursor_hidden(self, hidden: bool) -> None:
+        """阅读模式鼠标静止后隐藏光标，移动时恢复（不改变工具语义）。"""
+        hidden = bool(hidden)
+        if hidden == self._cursor_hidden:
+            return
+        self._cursor_hidden = hidden
+        self._apply_tool_cursor()
+
+    def _apply_tool_cursor(self) -> None:
+        """按当前工具 / 平移 / 隐藏光标状态设置画布光标。"""
+        if self._cursor_hidden:
+            self.setCursor(Qt.BlankCursor)
+            return
+        if self._tool == TOOL_READ:
+            self.setCursor(Qt.ClosedHandCursor if self._pan_active else Qt.OpenHandCursor)
+        elif self._tool == TOOL_SELECT:
+            self.setCursor(Qt.ArrowCursor)
+        else:
+            self.setCursor(Qt.CrossCursor)
+
+    def _reset_pan(self) -> None:
+        """清空拖动平移状态。"""
+        self._pan_active = False
+        self._pan_last_global = None
+        self._pan_moved = False
+
+    def pan_active(self) -> bool:
+        """当前是否正按住拖动平移（阅读工具）。"""
+        return self._pan_active
+
+    def _start_pan(self, event) -> None:
+        """开始按住平移（左键 / 中键）。"""
+        self._pan_active = True
+        self._pan_moved = False
+        self._pan_last_global = QPointF(event.globalPosition())
+        self._apply_tool_cursor()
+
+    def _move_pan(self, event) -> None:
+        """拖动中：按全局坐标位移平移视图（内容跟随光标）。"""
+        if not self._pan_active or self._pan_last_global is None:
+            return
+        current = event.globalPosition()
+        dx = current.x() - self._pan_last_global.x()
+        dy = current.y() - self._pan_last_global.y()
+        self._pan_last_global = QPointF(current)
+        if abs(dx) < 0.01 and abs(dy) < 0.01:
+            return
+        self._pan_moved = True
+        self._view.pan_by(-dx, -dy)
+
+    def _finish_pan(self) -> None:
+        """结束平移，恢复手形光标。"""
+        self._pan_active = False
+        self._pan_last_global = None
+        self._apply_tool_cursor()
+
+    def _viewport_anchor(self, global_pos: QPointF) -> QPointF:
+        """把全局坐标换成视口内锚点；不在视口内时退回视口中心。"""
+        viewport = self._view.viewport()
+        try:
+            point = viewport.mapFromGlobal(global_pos.toPoint())
+        except Exception:  # noqa: BLE001 - 极端环境下坐标映射失败按中心处理
+            point = None
+        if point is not None and viewport.rect().contains(point):
+            return QPointF(point)
+        return QPointF(viewport.width() / 2.0, viewport.height() / 2.0)
+
+    def handle_native_gesture(self, event) -> bool:
+        """处理触控板原生手势：双指捏合缩放 / 智能缩放切换适宽与整页。
+
+        Returns:
+            是否已处理（消费该事件）。
+        """
+        if self._tool != TOOL_READ:
+            return False
+        gesture_type = event.gestureType()
+        if gesture_type == Qt.ZoomNativeGesture:
+            delta = float(event.value())
+            factor = max(0.5, min(2.0, 1.0 + delta))
+            anchor = self._viewport_anchor(QPointF(event.globalPosition()))
+            self.zoom_gesture(factor, anchor)
+            return True
+        if gesture_type == Qt.SmartZoomNativeGesture:
+            self._view.doubleClicked.emit()
+            return True
+        if gesture_type in (Qt.BeginNativeGesture, Qt.EndNativeGesture):
+            return True
+        return False
+
+    def zoom_gesture(self, factor: float, anchor: QPointF | None = None) -> None:
+        """以视口内锚点缩放（``factor`` > 1 放大）。"""
+        self._view.zoom_at_requested(float(factor), anchor)
+
+    def event(self, event) -> bool:  # noqa: N802 - Qt 命名
+        """阅读工具下接收触控板原生手势（捏合缩放 / 智能缩放）。"""
+        if event.type() == QEvent.NativeGesture and self._tool == TOOL_READ:
+            if self.handle_native_gesture(event):
+                return True
+        return super().event(event)
 
     def set_selection_marks(self, marks: list) -> None:
         """由主窗口下发“选中对象”标记（页序号 + 页面显示坐标矩形 [+ 对象 key]）。
@@ -311,6 +455,7 @@ class _PagesCanvas(QWidget):
         self._rubber_page = -1
         self._rubber_extend = False
         self._snap_guides = []
+        self._reset_pan()
 
     def _movable_objects(self, page_index: int) -> list[overlays.MovableObject]:
         """当前页的可选中对象（新建对象 + 批注 + 原有文字 / 图片，按文档版本号缓存）。"""
@@ -353,6 +498,9 @@ class _PagesCanvas(QWidget):
         except Exception:  # noqa: BLE001 - 单页渲染失败时显示占位
             return None
         image = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
+        if self._reading_theme is not None and self._reading_theme.invert:
+            # 夜间阅读配色：渲染后整页反色（白纸黑字 → 黑纸白字），再在绘制时叠正片叠底色
+            image.invertPixels(QImage.InvertMode.InvertRgb)
         pixmap = QPixmap.fromImage(image)
         pixmap.setDevicePixelRatio(self._dpr)
         self._cache[index] = pixmap
@@ -373,7 +521,10 @@ class _PagesCanvas(QWidget):
             self._cache_revision = -1
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.fillRect(event.rect(), theme.CANVAS_BG)
+        if self._reading_theme is not None:
+            painter.fillRect(event.rect(), QColor(self._reading_theme.canvas_bg))
+        else:
+            painter.fillRect(event.rect(), theme.CANVAS_BG)
 
         if not self._rects:
             painter.setPen(QColor(theme.TEXT_MUTED))
@@ -388,6 +539,12 @@ class _PagesCanvas(QWidget):
             pixmap = self._pixmap_for(index)
             if pixmap is not None:
                 painter.drawPixmap(rect, pixmap, QRectF(pixmap.rect()))
+                if self._reading_theme is not None and self._reading_theme.tint:
+                    # 护眼 / 豆沙绿 / 夜间：在页面区域叠一层正片叠底色调（不影响文字对比度）
+                    painter.save()
+                    painter.setCompositionMode(QPainter.CompositionMode_Multiply)
+                    painter.fillRect(rect, QColor(self._reading_theme.tint))
+                    painter.restore()
             else:
                 painter.fillRect(rect, QColor("#FFFFFF"))
                 painter.setPen(QColor(theme.TEXT_MUTED))
@@ -399,15 +556,19 @@ class _PagesCanvas(QWidget):
             if self._active_search is not None and self._active_search[0] == index:
                 painter.fillRect(self._to_canvas(index, self._active_search[1]), theme.SEARCH_ACTIVE)
 
-            # 页面边框
-            pen = QPen(theme.PAGE_BORDER)
-            pen.setWidthF(1.0)
-            if index in self._selected_pages:
-                pen = QPen(theme.PAGE_SELECTED)
-                pen.setWidthF(2.0)
-            if index == self._current_page:
-                pen = QPen(theme.PAGE_CURRENT)
-                pen.setWidthF(2.0)
+            # 页面边框：阅读配色下统一用柔和边框（不画当前页橙框 / 多选蓝框，避免干扰阅读）
+            if self._reading_theme is not None:
+                pen = QPen(QColor(self._reading_theme.border))
+                pen.setWidthF(1.0)
+            else:
+                pen = QPen(theme.PAGE_BORDER)
+                pen.setWidthF(1.0)
+                if index in self._selected_pages:
+                    pen = QPen(theme.PAGE_SELECTED)
+                    pen.setWidthF(2.0)
+                if index == self._current_page:
+                    pen = QPen(theme.PAGE_CURRENT)
+                    pen.setWidthF(2.0)
             painter.setPen(pen)
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(rect.adjusted(-1, -1, 1, 1))
@@ -573,7 +734,21 @@ class _PagesCanvas(QWidget):
     # ------------------------------------------------------------------
     def mousePressEvent(self, event) -> None:  # noqa: N802
         """按下左键：根据当前工具开始手势或立即提交（便签）。"""
-        if event.button() != Qt.LeftButton or self._doc is None or not self._doc.is_open:
+        if self._doc is None or not self._doc.is_open:
+            super().mousePressEvent(event)
+            return
+        if self._tool == TOOL_READ:
+            # 仅阅读：左键 / 中键按住拖动平移；不选中、不编辑任何对象
+            pos = event.position()
+            page_index, _px, _py = self._page_at(pos)
+            if event.button() == Qt.LeftButton:
+                self._view.pageClicked.emit(page_index if page_index >= 0 else -1)
+            if event.button() in (Qt.LeftButton, Qt.MiddleButton):
+                self._start_pan(event)
+                return
+            super().mousePressEvent(event)
+            return
+        if event.button() != Qt.LeftButton:
             super().mousePressEvent(event)
             return
         pos = event.position()
@@ -612,7 +787,19 @@ class _PagesCanvas(QWidget):
         - 对象列表里没命中文字时，再用 ``text_edit.line_at`` 兜底判断点击点是否实际落在
           可编辑的原有文字行上（例如文字行被批注 / 图形包围盒干扰，或选区对象列表被覆盖）；
         - 空白、纯图片、纯图形、非文字批注双击不弹窗，也不产生撤销步。
+
+        仅阅读模式下双击不触发任何编辑：请求在“适应宽度 / 整页”之间切换。
         """
+        if (
+            event.button() == Qt.LeftButton
+            and self._tool == TOOL_READ
+            and self._doc is not None
+            and self._doc.is_open
+        ):
+            self._reset_pan()
+            self._apply_tool_cursor()
+            self._view.doubleClicked.emit()
+            return
         if (
             event.button() == Qt.LeftButton
             and self._tool == TOOL_SELECT
@@ -652,6 +839,10 @@ class _PagesCanvas(QWidget):
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         """拖动中：更新预览与墨迹点；选择工具下移动选中对象 / 手柄缩放 / 更新框选。"""
+        if self._tool == TOOL_READ:
+            if self._pan_active:
+                self._move_pan(event)
+            return
         if self._tool == TOOL_SELECT and (
                 self._obj_press_canvas is not None
                 or self._resize_press_canvas is not None
@@ -681,6 +872,12 @@ class _PagesCanvas(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         """松开左键：按工具提交相应请求；选择工具下结束拖动或提交框选。"""
+        if self._tool == TOOL_READ:
+            if self._pan_active and event.button() in (Qt.LeftButton, Qt.MiddleButton):
+                self._finish_pan()
+                return
+            super().mouseReleaseEvent(event)
+            return
         if event.button() == Qt.LeftButton and self._tool == TOOL_SELECT and (
                 self._obj_press_canvas is not None
                 or self._resize_press_canvas is not None
@@ -1022,6 +1219,9 @@ class PageView(QScrollArea):
     objectResizeCancelled = Signal()                 # 缩放中按 Esc：回到原尺寸
     deleteSelectionRequested = Signal()              # Delete / Backspace
     nudgeRequested = Signal(float, float)            # 方向键 / WASD 微调（pt）
+    # 仅阅读模式：以视口锚点缩放（触控板捏合 / Ctrl+滚轮）/ 双击切换适宽整页
+    zoomAtRequested = Signal(float, object)          # (缩放倍数, 视口内锚点 QPointF)
+    doubleClicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1037,12 +1237,27 @@ class PageView(QScrollArea):
         self._current_page: int = 0
         self._anchor_page: int = 0
         self._restoring: bool = False
+        # 仅阅读模式：平滑滚动（阅读模式启用）与平移余量
+        self._reading: bool = False
+        self._smooth_enabled: bool = False
+        self._smooth_active: bool = False
+        self._smooth_updating: bool = False
+        self._smooth_target_x: float = 0.0
+        self._smooth_target_y: float = 0.0
+        self._pan_rem_x: float = 0.0
+        self._pan_rem_y: float = 0.0
+        self._smooth_timer = QTimer(self)
+        self._smooth_timer.setInterval(SMOOTH_INTERVAL_MS)
+        self._smooth_timer.timeout.connect(self._smooth_step)
         self.verticalScrollBar().valueChanged.connect(self._on_scroll)
         self._canvas.setObjectName("pagesCanvas")
 
     # ------------------------------------------------------------------
     def set_document(self, doc: PdfDocument | None) -> None:
         """设置文档并回到顶部。"""
+        self._cancel_smooth()
+        self._pan_rem_x = 0.0
+        self._pan_rem_y = 0.0
         self._doc = doc
         self._current_page = 0
         self._canvas.set_document(doc)
@@ -1102,22 +1317,216 @@ class PageView(QScrollArea):
         """视口尺寸变化 → 重新布局（保持页面居中）。"""
         super().resizeEvent(event)
         if self._doc is not None and self._doc.is_open:
+            self._cancel_smooth()
             page_index = self._current_page
             ratio = self._relative_offset(page_index)
             self._canvas.relayout()
             QTimer.singleShot(0, lambda: self._restore_offset(page_index, ratio))
 
     # ------------------------------------------------------------------
-    def set_zoom(self, zoom: float) -> None:
-        """设置缩放倍数（保持当前页位置锚定）。"""
+    def set_zoom(self, zoom: float, anchor: QPointF | None = None) -> None:
+        """设置缩放倍数。
+
+        Args:
+            zoom: 目标缩放倍数。
+            anchor: 可选视口内锚点（逻辑像素）。传入时保持锚点下的页面位置不动
+                （触控板捏合 / Ctrl+滚轮 / 键盘缩放）；不传时保持当前页内相对偏移
+                （原有行为，窗口缩放按钮与适应类操作沿用）。
+        """
         zoom = max(ZOOM_MIN, min(ZOOM_MAX, float(zoom)))
         if abs(zoom - self._zoom) < 1e-6:
+            return
+        self._cancel_smooth()
+        if anchor is not None:
+            self._zoom_anchored(zoom, QPointF(anchor))
             return
         page_index = self._current_page
         ratio = self._relative_offset(page_index)
         self._zoom = zoom
         self._canvas.set_zoom(zoom)
         QTimer.singleShot(0, lambda: self._restore_offset(page_index, ratio))
+
+    def _zoom_anchored(self, zoom: float, anchor: QPointF) -> None:
+        """以视口内 ``anchor`` 为锚点缩放：锚点下的页内位置缩放后仍在同一视口位置。"""
+        hbar = self.horizontalScrollBar()
+        vbar = self.verticalScrollBar()
+        canvas_pt = QPointF(hbar.value() + anchor.x(), vbar.value() + anchor.y())
+        page_index, px, py = self._canvas._page_at(canvas_pt)
+        fallback_page = self._current_page
+        fallback_ratio = self._relative_offset(fallback_page)
+        self._zoom = zoom
+        self._canvas.set_zoom(zoom)
+        rects = self._canvas.page_rects()
+        self._restoring = True
+        try:
+            if 0 <= page_index < len(rects):
+                rect = rects[page_index]
+                target_x = rect.x() + px * zoom - anchor.x()
+                target_y = rect.y() + py * zoom - anchor.y()
+                hbar.setValue(int(round(target_x)))
+                vbar.setValue(int(round(target_y)))
+            elif 0 <= fallback_page < len(rects):
+                rect = rects[fallback_page]
+                vbar.setValue(max(0, int(rect.top() + rect.height() * fallback_ratio)))
+        finally:
+            self._restoring = False
+        self._sync_current_from_scroll()
+
+    # ------------------------------------------------------------------
+    # 仅阅读模式：平滑滚动 / 平移 / 配色 / 触控板手势
+    # ------------------------------------------------------------------
+    def set_reading(self, enabled: bool) -> None:
+        """进入 / 退出阅读交互：启用平滑滚动与拖动平移，清掉残余惯性。"""
+        self._reading = bool(enabled)
+        self._smooth_enabled = bool(enabled)
+        self._cancel_smooth()
+        self._pan_rem_x = 0.0
+        self._pan_rem_y = 0.0
+        self._canvas.set_reading(enabled)
+
+    def is_reading(self) -> bool:
+        """是否处于阅读交互（平滑滚动 / 拖动平移）。"""
+        return self._reading
+
+    def set_theme(self, name: str | None) -> None:
+        """设置阅读页面配色（``None`` 恢复原色 / 常规编辑外观）。"""
+        self._canvas.set_reading_theme(name)
+
+    def set_cursor_hidden(self, hidden: bool) -> None:
+        """阅读模式鼠标静止后隐藏 / 恢复光标。"""
+        self._canvas.set_cursor_hidden(hidden)
+
+    def pan_by(self, dx: float, dy: float) -> None:
+        """按逻辑像素平移视图（拖动平移；带小数累积，慢速拖动不丢像素）。"""
+        self._cancel_smooth()
+        hbar = self.horizontalScrollBar()
+        vbar = self.verticalScrollBar()
+        self._pan_rem_x += float(dx)
+        self._pan_rem_y += float(dy)
+        step_x = int(self._pan_rem_x)
+        step_y = int(self._pan_rem_y)
+        if step_x:
+            self._pan_rem_x -= step_x
+            hbar.setValue(hbar.value() + step_x)
+        if step_y:
+            self._pan_rem_y -= step_y
+            vbar.setValue(vbar.value() + step_y)
+
+    def scroll_smooth_by(self, dx: float, dy: float) -> None:
+        """平滑滚动一段距离（逻辑像素）；非阅读模式直接跳转。"""
+        if not dx and not dy:
+            return
+        hbar = self.horizontalScrollBar()
+        vbar = self.verticalScrollBar()
+        if not self._smooth_enabled:
+            hbar.setValue(hbar.value() + int(round(dx)))
+            vbar.setValue(vbar.value() + int(round(dy)))
+            return
+        base_x = self._smooth_target_x if self._smooth_active else float(hbar.value())
+        base_y = self._smooth_target_y if self._smooth_active else float(vbar.value())
+        self._smooth_target_x = max(
+            float(hbar.minimum()), min(float(hbar.maximum()), base_x + float(dx))
+        )
+        self._smooth_target_y = max(
+            float(vbar.minimum()), min(float(vbar.maximum()), base_y + float(dy))
+        )
+        self._smooth_active = True
+        if not self._smooth_timer.isActive():
+            self._smooth_timer.start()
+
+    def is_smooth_scrolling(self) -> bool:
+        """当前是否有进行中的平滑滚动。"""
+        return self._smooth_active
+
+    def smooth_target(self) -> tuple[float, float]:
+        """平滑滚动目标位置 ``(x, y)``（滚动条值）。"""
+        return self._smooth_target_x, self._smooth_target_y
+
+    def _cancel_smooth(self) -> None:
+        """立即停止平滑滚动（保留当前滚动条位置）。"""
+        self._smooth_timer.stop()
+        self._smooth_active = False
+
+    @staticmethod
+    def _approach(current: float, target: float) -> tuple[float, bool]:
+        """指数缓出的一步：返回 (新位置, 是否已到位)。"""
+        delta = target - current
+        if abs(delta) <= SMOOTH_SNAP:
+            return target, True
+        nxt = current + delta * SMOOTH_EASE
+        if abs(nxt - current) < SMOOTH_STEP_EPS:
+            return target, True
+        return nxt, False
+
+    def _smooth_step(self) -> None:
+        """定时步进：向目标位置缓动，到位后自动停止。"""
+        if not self._smooth_active:
+            self._smooth_timer.stop()
+            return
+        hbar = self.horizontalScrollBar()
+        vbar = self.verticalScrollBar()
+        cur_x = float(hbar.value())
+        cur_y = float(vbar.value())
+        new_x, done_x = self._approach(cur_x, self._smooth_target_x)
+        new_y, done_y = self._approach(cur_y, self._smooth_target_y)
+        self._smooth_updating = True
+        try:
+            if int(round(new_x)) != int(round(cur_x)):
+                hbar.setValue(int(round(new_x)))
+            if int(round(new_y)) != int(round(cur_y)):
+                vbar.setValue(int(round(new_y)))
+        finally:
+            self._smooth_updating = False
+        if done_x and done_y:
+            self._smooth_active = False
+            self._smooth_timer.stop()
+
+    def zoom_at_requested(self, factor: float, anchor: QPointF | None = None) -> None:
+        """请求以视口内锚点缩放（触控板捏合 / Ctrl+滚轮）；未给锚点时用视口中心。"""
+        if anchor is None:
+            viewport = self.viewport()
+            anchor = QPointF(viewport.width() / 2.0, viewport.height() / 2.0)
+        self.zoomAtRequested.emit(float(factor), QPointF(anchor))
+
+    def _event_viewport_anchor(self, event) -> QPointF:
+        """取滚轮事件位置的视口内锚点；不在视口内时退回视口中心。"""
+        viewport = self.viewport()
+        try:
+            point = viewport.mapFromGlobal(event.globalPosition().toPoint())
+        except Exception:  # noqa: BLE001 - 坐标映射失败按中心处理
+            point = None
+        if point is not None and viewport.rect().contains(point):
+            return QPointF(point)
+        return QPointF(viewport.width() / 2.0, viewport.height() / 2.0)
+
+    @staticmethod
+    def _wheel_delta_to_pixels(angle: QPoint, pixel: QPoint, shift: bool) -> tuple[float, float]:
+        """滚轮增量 → 像素位移：触控板优先用像素增量，普通滚轮按格换算；Shift 转横向。"""
+        # Qt 约定：angleDelta / pixelDelta 正向为“向上/向左滚动”，
+        # 而滚动条数值增大才是向下/向右滚动，故此处取反换算为内容位移。
+        if not pixel.isNull():
+            dx = -float(pixel.x())
+            dy = -float(pixel.y())
+        else:
+            dx = -angle.x() / 120.0 * WHEEL_STEP
+            dy = -angle.y() / 120.0 * WHEEL_STEP
+        if shift and abs(dx) < 1e-6:
+            dx, dy = dy, 0.0
+        return dx, dy
+
+    @staticmethod
+    def _zoom_factor_for_delta(delta: int) -> float:
+        """Ctrl+滚轮 / 捏合缩放增量 → 缩放倍数（高精度小增量按比例缩小步长）。"""
+        magnitude = max(0.05, min(1.0, abs(float(delta)) / 120.0))
+        step = 0.14 * magnitude
+        return 1.0 + step if delta > 0 else 1.0 / (1.0 + step)
+
+    def event(self, event) -> bool:  # noqa: N802 - Qt 命名
+        """阅读模式下兜底接收触控板原生手势（事件落在滚动区域本身时）。"""
+        if event.type() == QEvent.NativeGesture and self._reading:
+            if self._canvas.handle_native_gesture(event):
+                return True
+        return super().event(event)
 
     def set_tool(self, tool: str, shape_kind: str = "rect") -> None:
         """切换鼠标工具。"""
@@ -1167,6 +1576,7 @@ class PageView(QScrollArea):
         rects = self._canvas.page_rects()
         if not rects:
             return
+        self._cancel_smooth()
         index = max(0, min(index, len(rects) - 1))
         self._restoring = True
         self.verticalScrollBar().setValue(max(0, int(rects[index].top() - MARGIN / 2)))
@@ -1183,9 +1593,15 @@ class PageView(QScrollArea):
         self.currentPageChanged.emit(index)
 
     def _on_scroll(self, _value: int) -> None:
-        """滚动条变化 → 计算当前页。"""
+        """滚动条变化 → 计算当前页（外部改动滚动条时中断阅读惯性滚动）。"""
         if self._restoring:
             return
+        if self._smooth_active and not self._smooth_updating:
+            self._cancel_smooth()
+        self._sync_current_from_scroll()
+
+    def _sync_current_from_scroll(self) -> None:
+        """按当前滚动位置更新当前页。"""
         rects = self._canvas.page_rects()
         if not rects:
             return
@@ -1199,11 +1615,34 @@ class PageView(QScrollArea):
 
     # ------------------------------------------------------------------
     def wheelEvent(self, event) -> None:  # noqa: N802
-        """Ctrl + 滚轮缩放，其余交给默认滚动。"""
+        """滚轮 / 触控板：Ctrl+滚轮以光标为锚缩放；阅读模式下平滑滚动。
+
+        阅读模式的增补体验：
+        - 触控板双指滑动（``pixelDelta``）与高精度滚轮按实际位移平滑滚动；
+        - 两指斜向 / 横向滑动同时滚动水平与垂直方向，Shift+滚轮转为横向滚动；
+        - Ctrl+滚轮 / 触控板捏合缩放时保持光标下的页面位置不动（见 :meth:`set_zoom`）。
+        """
         if event.modifiers() & Qt.ControlModifier:
-            delta = event.angleDelta().y()
-            if delta:
-                self.zoomRequested.emit(1 if delta > 0 else -1)
+            if self._smooth_enabled:
+                pixel = event.pixelDelta()
+                angle = event.angleDelta()
+                delta = pixel.y() if (not pixel.isNull() and pixel.y()) else angle.y()
+                if delta:
+                    anchor = self._event_viewport_anchor(event)
+                    self.zoomAtRequested.emit(self._zoom_factor_for_delta(delta), anchor)
+            else:
+                delta = event.angleDelta().y()
+                if delta:
+                    self.zoomRequested.emit(1 if delta > 0 else -1)
+            event.accept()
+            return
+        if self._smooth_enabled:
+            modifiers = event.modifiers()
+            dx, dy = self._wheel_delta_to_pixels(
+                event.angleDelta(), event.pixelDelta(), bool(modifiers & Qt.ShiftModifier)
+            )
+            if dx or dy:
+                self.scroll_smooth_by(dx, dy)
             event.accept()
             return
         super().wheelEvent(event)

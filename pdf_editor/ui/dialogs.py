@@ -721,8 +721,15 @@ class ShortcutsDialog(QDialog):
             "<tr><td><b>Ctrl + 0</b></td><td>适应页面</td></tr>"
             "<tr><td><b>Ctrl + 1</b></td><td>适应宽度</td></tr>"
             "<tr><td><b>Ctrl + 2</b></td><td>实际大小 100%</td></tr>"
-            "<tr><td><b>Esc</b></td><td>取消当前工具 / 回到浏览模式</td></tr>"
+            "<tr><td><b>Esc</b></td><td>取消当前工具 / 回到浏览模式 / 退出仅阅读模式</td></tr>"
             "<tr><td><b>PageUp / PageDown</b></td><td>上一页 / 下一页</td></tr>"
+            "<tr><td><b>F11</b></td><td>进入 / 退出仅阅读模式（全屏沉浸阅读）</td></tr>"
+            "<tr><td><b>仅阅读：空格 / Shift + 空格</b></td><td>向下 / 向上平滑翻一屏</td></tr>"
+            "<tr><td><b>仅阅读：← / →</b></td><td>上一页 / 下一页（放大后可横向滚动时改为横向平移）</td></tr>"
+            "<tr><td><b>仅阅读：Home / End</b></td><td>跳到首页 / 末页</td></tr>"
+            "<tr><td><b>仅阅读：+ / -</b></td><td>以视口中心放大 / 缩小（Ctrl + 0 / 1 / 2：整页 / 适宽 / 100%）</td></tr>"
+            "<tr><td><b>仅阅读：拖动 / 滚轮 / 捏合</b></td><td>按住拖动平移 · 滚轮或双指滑动滚动 · 捏合或 Ctrl + 滚轮缩放 · 双击切换适宽整页</td></tr>"
+            "<tr><td><b>仅阅读：Ctrl + F</b></td><td>悬浮条查找，回车下一处 / Shift + 回车上一处 / Esc 清空</td></tr>"
             "</table>"
         )
         text.setTextFormat(Qt.RichText)
@@ -752,8 +759,8 @@ class AboutDialog(QDialog):
         body = QLabel(
             f"版本 {version}\n\n"
             "免费、完全离线的 Windows 桌面 PDF 编辑器：\n"
-            "阅读、编辑原有文字、页面管理、文字/高亮/手绘/形状/图片/便签批注、\n"
-            "水印、导出图片、压缩、查找、撤销重做。\n\n"
+            "阅读、仅阅读模式（全屏沉浸 + 护眼 / 夜间配色）、编辑原有文字、页面管理、\n"
+            "文字/高亮/手绘/形状/图片/便签批注、水印、导出图片、压缩、查找、撤销重做。\n\n"
             "不联网、无登录、无 VIP 限制。"
         )
         body.setWordWrap(True)

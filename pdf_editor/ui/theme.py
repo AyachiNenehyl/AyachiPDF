@@ -354,6 +354,96 @@ def build_stylesheet() -> str:
         font-weight: 600;
         padding: 0 8px;
     }}
+    /* ---------- 仅阅读模式：深色悬浮控制条 / 提示 ---------- */
+    QFrame#readingBar {{
+        background: rgba(26, 29, 36, 240);
+        border: 1px solid rgba(255, 255, 255, 36);
+        border-radius: 22px;
+    }}
+    QFrame#readingBar QLabel {{
+        background: transparent;
+        color: #E9ECF1;
+    }}
+    QLabel#readingBarTitle {{
+        color: #AEB6C2;
+        font-size: 9pt;
+    }}
+    QLabel#readingBarPage {{
+        color: #FFFFFF;
+        font-weight: 600;
+        font-size: 10.5pt;
+    }}
+    QLabel#readingBarZoom {{
+        color: #DFE4EA;
+        font-size: 9.5pt;
+    }}
+    QLabel#readingBarCount {{
+        color: #AEB6C2;
+        font-size: 9pt;
+    }}
+    QFrame#readingBarSep {{
+        background: rgba(255, 255, 255, 58);
+        border: none;
+    }}
+    QFrame#readingBar QToolButton {{
+        background: transparent;
+        border: none;
+        border-radius: 8px;
+        padding: 5px 8px;
+        color: #E9ECF1;
+        font-size: 10pt;
+    }}
+    QFrame#readingBar QToolButton:hover {{
+        background: rgba(255, 255, 255, 30);
+    }}
+    QFrame#readingBar QToolButton:pressed {{
+        background: rgba(255, 255, 255, 52);
+    }}
+    QFrame#readingBar QToolButton:disabled {{
+        color: #6B7280;
+    }}
+    QFrame#readingBar QLineEdit {{
+        background: rgba(255, 255, 255, 24);
+        border: 1px solid rgba(255, 255, 255, 52);
+        border-radius: 9px;
+        padding: 4px 8px;
+        color: #F2F4F7;
+        selection-background-color: {PRIMARY};
+        selection-color: #FFFFFF;
+    }}
+    QFrame#readingBar QLineEdit:focus {{
+        border-color: {PRIMARY};
+    }}
+    QFrame#readingBar QComboBox {{
+        background: rgba(255, 255, 255, 24);
+        border: 1px solid rgba(255, 255, 255, 52);
+        border-radius: 9px;
+        padding: 4px 8px;
+        color: #F2F4F7;
+    }}
+    QFrame#readingBar QComboBox:hover {{
+        border-color: {PRIMARY};
+    }}
+    QFrame#readingBar QComboBox::drop-down {{
+        border: none;
+        width: 16px;
+    }}
+    QFrame#readingBar QComboBox QAbstractItemView {{
+        background: #23262D;
+        color: #E9ECF1;
+        border: 1px solid #3A3F4A;
+        selection-background-color: {PRIMARY};
+        selection-color: #FFFFFF;
+        outline: none;
+    }}
+    QLabel#readingHint {{
+        background: rgba(26, 29, 36, 236);
+        color: #F2F4F7;
+        border: 1px solid rgba(255, 255, 255, 36);
+        border-radius: 17px;
+        padding: 8px 20px;
+        font-size: 10pt;
+    }}
     """
 
 

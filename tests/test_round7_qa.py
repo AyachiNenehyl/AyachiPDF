@@ -1141,8 +1141,8 @@ class TestWindowVersionAndStartup:
         from pdf_editor import APP_VERSION
 
         labels = " ".join(label.text() for label in window.findChildren(QLabel))
-        assert APP_VERSION == "1.6.0"
-        assert f"v{APP_VERSION}" in labels, "窗口内版本标识应与 APP_VERSION（1.6.0）一致"
+        assert APP_VERSION == "1.6.1"
+        assert f"v{APP_VERSION}" in labels, "窗口内版本标识应与 APP_VERSION（1.6.1）一致"
         assert "AyachiNenehyl" in labels, "窗口页脚不应丢失作者署名"
 
         hooks.about_shown = 0
