@@ -1250,7 +1250,7 @@ class TestOptionalUiImprovements:
 
         from pdf_editor.core.document import DocInfo
 
-        long_path = "C:////文档////非常长的目录名称用于验证折行效果////子目录////" + "a" * 40 + "\\示例文档.pdf"
+        long_path = "C:////文档////超长目录名称用于验证折行效果////子目录////" + "a" * 40 + "\\示例文档.pdf"
         info = DocInfo(path=long_path, page_count=6, file_size=1024 * 100, first_page_size=(595.3, 841.9))
         dialog = hooks.real_dialogs["PropertiesDialog"](window, info)
         try:

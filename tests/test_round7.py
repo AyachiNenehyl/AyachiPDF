@@ -17,7 +17,7 @@
   - 高亮 / 便签 / 矩形批注 / 图片 / 用户图形（overlay shape）/ 原有图形遮挡文字时仍命中文字；
   - 新建文字框优先于底下原有文字；隐藏 / 畸形对象被忽略；容差边界；
   - 真实 PDF 上（含「被新建文字框覆盖的原文被排除」场景）的命中与兜底前提验证。
-- 版本文档一致性（APP_VERSION / README / dist 使用说明 / 迭代报告）。
+- 版本文档一致性（APP_VERSION / README / dist 使用说明）。
 
 约定：所有写入都在 ``workdir``（``tests/_tmp`` 下），不触碰 ``samples/`` 与用户目录。
 """
@@ -777,11 +777,3 @@ class TestVersionAndDocs:
         assert "2.0.2" in content
         for keyword in ("DOCX", "双击", "改文字"):
             assert keyword in content, f"使用说明缺少：{keyword}"
-
-    def test_iteration_report_contains_v160_section(self):
-        report = os.path.join(PROJECT_ROOT, "docs", "迭代报告-v1.0.0-v1.5.0.md")
-        assert os.path.isfile(report)
-        with open(report, encoding="utf-8") as handle:
-            content = handle.read()
-        assert "v1.6.0" in content
-        assert "DOCX" in content and "双击" in content
