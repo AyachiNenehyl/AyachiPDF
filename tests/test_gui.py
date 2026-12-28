@@ -240,10 +240,10 @@ class TestOpenAndRead:
         window.zoom_out()
         qapp.processEvents()
         assert window._zoom == pytest.approx(1.0)
-        for _ in range(12):
+        for _ in range(16):
             window.zoom_in()
         qapp.processEvents()
-        assert window._zoom == pytest.approx(4.0)
+        assert window._zoom == pytest.approx(10.0)
         for _ in range(24):
             window.zoom_out()
         qapp.processEvents()
@@ -447,8 +447,11 @@ class TestToolsAndEditing:
         assert hooks.text_dialog_calls == ["添加文字"]
         assert window.act_undo.isEnabled()
         assert window._annotations.count() == 0, "文字写入内容流，不应出现在批注面板"
+        assert window._tool == "select", "文字工具插入成功后应自动切回选择"
 
-        # 空文字：提示并不写入
+        # 空文字：提示并不写入（重新选择文字工具测试取消分支）
+        window._set_tool("text")
+        qapp.processEvents()
         hooks.text_input = "   "
         before_text = window.document.page_text(0)
         click_canvas(window, 0, 320, 500)
@@ -520,8 +523,11 @@ class TestToolsAndEditing:
         assert items[0].content == "界面便签内容"
         assert hooks.text_dialog_calls == ["添加便签"]
         assert window._annotations.count() == 1
+        assert window._tool == "select", "便签工具添加成功后应自动切回选择"
 
-        # 面板里预先填好内容后点击，不再弹输入框
+        # 面板里预先填好内容后再次选择便签工具点击，不再弹输入框
+        window._set_tool("note")
+        qapp.processEvents()
         window._tools._note_text.setPlainText("面板预填便签")
         click_canvas(window, 0, 320, 600)
         items = annotations.list_annotations(window.document.doc)
@@ -538,11 +544,14 @@ class TestToolsAndEditing:
         drag_canvas(window, 0, 300, 500, 460, 575)
         assert len(window.document.page(0).get_images(full=True)) == 1
         assert window.document.is_dirty
+        assert window._tool == "select", "图片工具插入成功后应自动切回选择"
         window.act_undo.trigger()
         qapp.processEvents()
         assert len(window.document.page(0).get_images(full=True)) == 0
 
-        # 单击按原图尺寸放置（自动裁剪进页面）
+        # 单击按原图尺寸放置（自动裁剪进页面；需重新选择图片工具）
+        window._set_tool("image")
+        qapp.processEvents()
         click_canvas(window, 0, 100, 640)
         assert len(window.document.page(0).get_images(full=True)) == 1
 

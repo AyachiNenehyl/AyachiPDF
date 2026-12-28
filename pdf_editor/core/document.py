@@ -367,13 +367,16 @@ class PdfDocument:
             sizes.append((float(rect.width), float(rect.height)))
         return sizes
 
-    def render_page(self, index: int, zoom: float, dpr: float = 1.0) -> pymupdf.Pixmap:
+    def render_page(self, index: int, zoom: float, dpr: float = 1.0,
+                    clip: tuple[float, float, float, float] | None = None) -> pymupdf.Pixmap:
         """渲染指定页。
 
         Args:
             index: 0 基页序号。
             zoom: 缩放倍数（1.0 表示 72dpi 原始大小）。
             dpr: 设备像素比（高 DPI 屏幕传入 1.25/1.5/2.0 等）。
+            clip: 可选裁剪区域 ``(x0, y0, x1, y1)``（显示坐标系 pt，即 ``page.rect`` 空间，
+                已含页内旋转）；高倍缩放时只渲染可见分块，控制内存占用。
 
         Returns:
             不带透明通道的 RGB Pixmap（宽高为 逻辑尺寸 * dpr）。
@@ -381,6 +384,10 @@ class PdfDocument:
         page = self.page(index)
         scale = max(0.01, float(zoom) * max(0.1, float(dpr)))
         matrix = pymupdf.Matrix(scale, scale)
+        if clip is not None:
+            rect = pymupdf.Rect(clip)
+            if rect.width > 0 and rect.height > 0:
+                return page.get_pixmap(matrix=matrix, clip=rect, alpha=False, annots=True)
         return page.get_pixmap(matrix=matrix, alpha=False, annots=True)
 
     def page_text(self, index: int) -> str:

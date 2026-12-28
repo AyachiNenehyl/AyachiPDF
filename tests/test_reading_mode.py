@@ -16,7 +16,12 @@
 - 阅读配色：原色 / 护眼 / 豆沙绿 / 夜间（整页反色）实际绘制像素、画布底色、
   切换即重建缓存、记住选择、退出恢复常规外观；
 - 悬浮条自动隐藏 / 鼠标活动唤醒 / 光标隐藏与恢复 / 查找框聚焦时保持显示；
-- 阅读进度条与页码同步、窗口缩放按适宽自动重算、悬浮条查找（回车 / Shift+回车 / Esc）。
+- 悬浮条随阅读方向滑动（v1.6.2）：向下滚动 / 翻屏时向下滑出隐藏、向上返回时滑回，
+  动画逐帧位置、小幅反向抖动防闪烁、拖动平移联动、翻页按钮不隐藏、查找立即恢复；
+- 阅读进度条与页码同步、窗口缩放按适宽自动重算、悬浮条查找（回车 / Shift+回车 / Esc）；
+- 缩放上限 10 倍（1000%）与高倍分块渲染（只渲染可见分块、裁剪位图与整页一致）；
+- 进入阅读模式页面居中：短文档 / 短页垂直居中、长页页顶留白且水平居中、多页对齐当前页、
+  整页模式居中、窗口缩放保持对齐、滚动 / 锚点缩放解除对齐。
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ import time
 
 import pymupdf
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt
+from PySide6.QtCore import QAbstractAnimation, QEvent, QPoint, QPointF, QRectF, QSettings, Qt
 from PySide6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -42,6 +47,12 @@ from pdf_editor.ui.reading import (
     ReadingProgress,
     get_theme,
     is_valid_theme,
+)
+from pdf_editor.ui.page_view import (
+    FULL_RENDER_MAX_PIXELS,
+    MARGIN,
+    READING_PAGE_TOP_MARGIN,
+    ZOOM_MAX,
 )
 
 SAMPLE_ZH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "samples", "sample_zh.pdf")
@@ -1084,11 +1095,12 @@ class TestReadingChromeAndThemes:
         canvas = window._page_view.canvas()
         assert window._reading_bar.isVisible()
         assert canvas.cursor().shape() == Qt.OpenHandCursor
-        # 静止超时：隐藏悬浮条与光标
+        # 静止超时：悬浮条向下滑出并隐藏、光标隐藏
         window._on_reading_idle()
-        pump(qapp, 1, 0.005)
-        assert not window._reading_bar.isVisible()
         assert canvas.cursor().shape() == Qt.BlankCursor
+        assert wait_until(qapp, lambda: not window._reading_bar.isVisible(), timeout=1.5, interval=0.01), \
+            "静止超时后悬浮条应完成滑出并隐藏"
+        assert window._reading_bar_slide == pytest.approx(0.0, abs=1e-3)
         # 鼠标活动：立刻唤醒并恢复手形光标
         window._on_reading_activity()
         pump(qapp, 1, 0.005)
@@ -1128,8 +1140,7 @@ class TestReadingChromeAndThemes:
         window._page_view.setFocus()
         pump(qapp, 2, 0.005)
         window._on_reading_idle()
-        pump(qapp, 1, 0.005)
-        assert not window._reading_bar.isVisible()
+        assert wait_until(qapp, lambda: not window._reading_bar.isVisible(), timeout=1.5, interval=0.01)
 
     def test_resize_refits_when_fit_mode_active(self, qapp, window, workdir):
         path = make_blank_text_pdf(os.path.join(workdir, "resize.pdf"), 3)
@@ -1243,3 +1254,475 @@ class TestReadingSearch:
         QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, pt)
         pump(qapp, 2, 0.005)
         assert not bar.search_has_focus(), "点击页面应把焦点从查找框还给页面"
+
+# ======================================================================
+# 8. 缩放上限（10 倍）与进入阅读模式页面居中
+# ======================================================================
+def make_short_landscape_pdf(path: str) -> str:
+    """生成单页横向短文档（适宽后高度小于视口，用于验证垂直居中）。"""
+    doc = pymupdf.open()
+    page = doc.new_page(width=842, height=420)
+    page.insert_text((72, 120), "Short landscape slide", fontname="helv", fontsize=30,
+                     color=(0.1, 0.1, 0.1))
+    doc.save(path, garbage=3, deflate=True)
+    doc.close()
+    return path
+
+
+def vertical_gaps(window):
+    """当前页与视口上下沿的距离 ``(top, bottom)``（逻辑像素）。"""
+    pv = window._page_view
+    rect = pv.canvas().page_rects()[window._current_page]
+    scroll = pv.verticalScrollBar().value()
+    return rect.top() - scroll, pv.viewport().height() - (rect.bottom() - scroll)
+
+
+def horizontal_gaps(window):
+    """当前页与视口左右沿的距离 ``(left, right)``（逻辑像素）。"""
+    pv = window._page_view
+    rect = pv.canvas().page_rects()[window._current_page]
+    scroll = pv.horizontalScrollBar().value()
+    return rect.left() - scroll, pv.viewport().width() - (rect.right() - scroll)
+
+
+class TestZoomTenXAndCentering:
+    def test_zoom_limit_is_ten_times(self, qapp, window):
+        assert ZOOM_MAX == pytest.approx(10.0)
+        open_doc(qapp, window, SAMPLE_ZH)
+        window.actual_size()
+        pump(qapp)
+        for _ in range(30):
+            window.zoom_in()
+        pump(qapp)
+        assert window._zoom == pytest.approx(10.0)
+        assert window._zoom_label.text() == "缩放 1000%"
+        assert window._page_view.zoom() == pytest.approx(10.0)
+        # 超过上限后缩小一级回到 10 / 1.25
+        window.zoom_out()
+        pump(qapp)
+        assert window._zoom == pytest.approx(10.0 / 1.25)
+
+    def test_reading_bar_zoom_reaches_1000_percent(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        for _ in range(12):
+            window._set_zoom(window._zoom * 1.3)
+        pump(qapp)
+        assert window._zoom == pytest.approx(10.0)
+        assert window._reading_bar._zoom_label.text() == "1000%"
+        assert window._page_view.zoom() == pytest.approx(10.0)
+
+    def test_high_zoom_uses_tiles_and_draws_content(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        pv = window._page_view
+        canvas = pv.canvas()
+        window._set_zoom(10.0)
+        pump(qapp, 2, 0.02)
+        rect = canvas.page_rects()[0]
+        assert canvas._full_pixmap_pixels(rect) > FULL_RENDER_MAX_PIXELS, "10 倍整页位图应超出整页渲染预算"
+        # 滚到正文区域后抓视口：只渲染可见分块，不生成整页超大位图
+        pv.verticalScrollBar().setValue(int(rect.top() + 150 * 10.0))
+        pv.horizontalScrollBar().setValue(int(rect.left() + 60 * 10.0))
+        pump(qapp, 2, 0.02)
+        image = pv.viewport().grab().toImage()
+        assert len(canvas._cache) == 0, "高倍缩放不应走整页像素图缓存"
+        assert len(canvas._tiles) >= 1, "应渲染可见分块"
+        raw = []
+        for yy in range(10, image.height() - 10, 53):
+            for xx in range(10, image.width() - 10, 53):
+                raw.append(image.pixelColor(xx, yy))
+        assert any(c.red() < 80 and c.green() < 80 for c in raw), "10 倍缩放应能看到清晰的深色文字"
+        assert any(c.red() > 200 and c.green() > 200 and c.blue() > 200 for c in raw), "应能看到浅色页面底"
+        # 缩回常规倍率后重新走整页像素图
+        window.fit_width()
+        pump(qapp, 2, 0.02)
+        pv.viewport().grab()
+        rect = canvas.page_rects()[0]
+        assert canvas._full_pixmap_pixels(rect) <= FULL_RENDER_MAX_PIXELS
+        assert len(canvas._cache) >= 1 and len(canvas._tiles) == 0
+
+    def test_zoom_change_refreshes_full_pixmap_cache(self, qapp, window):
+        open_doc(qapp, window, SAMPLE_ZH)
+        canvas = window._page_view.canvas()
+        canvas._pixmap_for(0)
+        assert 0 in canvas._cache
+        window.zoom_in()
+        assert canvas._cache == {}, "缩放后应立即清空旧分辨率的整页位图缓存"
+        pump(qapp)
+        pm = canvas._pixmap_for(0)
+        rect = canvas.page_rects()[0]
+        assert pm.width() == pytest.approx(rect.width() * canvas._dpr, abs=2.0)
+
+    def test_stale_low_zoom_cache_is_rerendered_not_stretched(self, qapp, window):
+        """旧低倍位图留在缓存里时不能被拉伸绘制：应丢弃并按当前显示尺寸重渲染。"""
+        open_doc(qapp, window, SAMPLE_ZH)
+        canvas = window._page_view.canvas()
+        window._set_zoom(0.25)
+        pump(qapp)
+        low = canvas._pixmap_for(0)
+        low_rect = canvas.page_rects()[0]
+        assert low.width() == pytest.approx(low_rect.width() * canvas._dpr, abs=2.0)
+        # 模拟状态错位：显示布局放大到 4 倍，但缓存里的 25% 低清位图没有被清掉
+        canvas._zoom = 4.0
+        canvas.relayout()
+        rect4 = canvas.page_rects()[0]
+        assert 0 in canvas._cache and canvas._cache[0].width() == low.width()
+        pm = canvas._pixmap_for(0)
+        assert pm.width() == pytest.approx(rect4.width() * canvas._dpr, abs=2.0)
+        assert pm.width() > low.width() * 10, "应重新渲染为高分辨率位图，而不是拉伸旧图"
+        assert canvas._cache[0].width() == pm.width()
+
+    def test_render_follows_layout_rect_when_zoom_state_stale(self, qapp, window):
+        """布局矩形与 canvas 缩放状态错位时，仍按页面实际显示尺寸渲染（不低清拉伸）。"""
+        open_doc(qapp, window, SAMPLE_ZH)
+        canvas = window._page_view.canvas()
+        window._set_zoom(0.25)
+        pump(qapp)
+        rect = canvas.page_rects()[0]
+        canvas._rects[0] = QRectF(rect.x(), rect.y(), rect.width() * 4.0, rect.height() * 4.0)
+        pm = canvas._pixmap_for(0)
+        assert pm.width() == pytest.approx(canvas._rects[0].width() * canvas._dpr, abs=3.0)
+        assert pm.height() == pytest.approx(canvas._rects[0].height() * canvas._dpr, abs=3.0)
+
+    def test_paint_event_replaces_stale_low_res_cached_pixmap(self, qapp, window):
+        """绘制路径抓到过期低清缓存时应自动重渲染，缓存同步更新为当前分辨率。"""
+        open_doc(qapp, window, SAMPLE_ZH)
+        pv = window._page_view
+        canvas = pv.canvas()
+        window._set_zoom(0.25)
+        pump(qapp)
+        canvas._pixmap_for(0)
+        # 绕过 set_zoom：布局放大但旧 25% 位图仍在 _cache
+        canvas._zoom = 4.0
+        canvas.relayout()
+        pv.verticalScrollBar().setValue(int(canvas.page_rects()[0].top()))
+        pv.horizontalScrollBar().setValue(int(canvas.page_rects()[0].left()))
+        pump(qapp, 2, 0.02)
+        pv.viewport().grab()
+        rect = canvas.page_rects()[0]
+        pm = canvas._cache.get(0)
+        assert pm is not None
+        assert pm.width() == pytest.approx(rect.width() * canvas._dpr, abs=2.0)
+        assert pm.height() == pytest.approx(rect.height() * canvas._dpr, abs=2.0)
+
+    def test_render_page_clip_matches_full_pixmap(self, qapp, window, workdir):
+        path = make_blank_text_pdf(os.path.join(workdir, "clip.pdf"), 1)
+        open_doc(qapp, window, path)
+        doc = window.document
+        zoom, dpr = 2.0, 1.5
+        full = doc.render_page(0, zoom, dpr)
+        clip = (60.0, 50.0, 300.0, 200.0)
+        sub = doc.render_page(0, zoom, dpr, clip=clip)
+        scale = zoom * dpr
+        assert sub.width == pytest.approx(int(round((clip[2] - clip[0]) * scale)), abs=2)
+        assert sub.height == pytest.approx(int(round((clip[3] - clip[1]) * scale)), abs=2)
+        x0 = int(round(clip[0] * scale))
+        y0 = int(round(clip[1] * scale))
+        matches = total = 0
+        for yy in range(0, sub.height, 7):
+            for xx in range(0, sub.width, 7):
+                if 0 <= x0 + xx < full.width and 0 <= y0 + yy < full.height:
+                    total += 1
+                    if sub.pixel(xx, yy) == full.pixel(x0 + xx, y0 + yy):
+                        matches += 1
+        assert total > 50 and matches / total > 0.98, "裁剪分块应与整页渲染同一区域像素一致"
+
+    def test_enter_centers_short_document(self, qapp, window, workdir):
+        path = make_short_landscape_pdf(os.path.join(workdir, "short.pdf"))
+        enter_reading(qapp, window, path)
+        pv = window._page_view
+        rect = pv.canvas().page_rects()[0]
+        vp = pv.viewport()
+        assert rect.height() + 2 * MARGIN <= vp.height(), "测试前提：适宽后整页能放进视口"
+        assert pv.verticalScrollBar().maximum() == 0
+        top, bottom = vertical_gaps(window)
+        left, right = horizontal_gaps(window)
+        assert top == pytest.approx(bottom, abs=1.5), "短文档进入阅读模式应垂直居中"
+        assert left == pytest.approx(right, abs=1.5), "应水平居中"
+        assert top > MARGIN, "应比常规页边距更居中"
+        # 退出阅读模式后恢复常规布局（不再额外居中）
+        window.exit_reading_mode()
+        pump(qapp)
+        assert pv.canvas().page_rects()[0].top() == pytest.approx(MARGIN, abs=0.5)
+
+    def test_enter_aligns_tall_page_top_and_centers_horizontally(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        pv = window._page_view
+        rect = pv.canvas().page_rects()[0]
+        vp = pv.viewport()
+        assert rect.height() > vp.height(), "测试前提：A4 适宽后高于视口"
+        top, _bottom = vertical_gaps(window)
+        left, right = horizontal_gaps(window)
+        assert top == pytest.approx(READING_PAGE_TOP_MARGIN, abs=1.0), "页顶应留出少量边距，不贴屏幕边"
+        assert left == pytest.approx(right, abs=1.5), "水平方向应居中"
+
+    def test_enter_aligns_current_page_after_mid_page_scroll(self, qapp, window):
+        open_doc(qapp, window, SAMPLE_ZH)
+        pv = window._page_view
+        window.goto_page(3)
+        pump(qapp)
+        pv.verticalScrollBar().setValue(pv.verticalScrollBar().value() + 300)
+        pump(qapp)
+        assert window.enter_reading_mode(fullscreen=False)
+        pump(qapp)
+        assert window._current_page == 3
+        assert pv._align_page == 3
+        top, _bottom = vertical_gaps(window)
+        assert top == pytest.approx(READING_PAGE_TOP_MARGIN, abs=1.0), "应对齐到当前页页顶而不是页中段"
+        left, right = horizontal_gaps(window)
+        assert left == pytest.approx(right, abs=1.5)
+
+    def test_fit_page_centers_current_page(self, qapp, window, workdir):
+        path = make_blank_text_pdf(os.path.join(workdir, "fitpage.pdf"), 3)
+        enter_reading(qapp, window, path)
+        pv = window._page_view
+        window.goto_page(1)
+        pump(qapp)
+        window.fit_page()
+        pump(qapp, 3, 0.01)
+        assert window._reading_fit_mode == "page"
+        top, bottom = vertical_gaps(window)
+        left, right = horizontal_gaps(window)
+        assert top > 10, "整页模式页面不应贴住视口上沿"
+        assert top == pytest.approx(bottom, abs=2.5), "整页模式当前页应垂直居中"
+        assert left == pytest.approx(right, abs=1.5), "整页模式应水平居中"
+
+    def test_double_click_toggle_keeps_page_centered(self, qapp, window, workdir):
+        path = make_blank_text_pdf(os.path.join(workdir, "dblcenter.pdf"), 2)
+        enter_reading(qapp, window, path)
+        pv = window._page_view
+        # 适宽 → 整页：居中
+        window._on_reading_double_clicked()
+        pump(qapp, 3, 0.01)
+        assert window._reading_fit_mode == "page"
+        top, bottom = vertical_gaps(window)
+        assert top == pytest.approx(bottom, abs=2.5)
+        # 整页 → 适宽：长页页顶留白
+        window._on_reading_double_clicked()
+        pump(qapp, 3, 0.01)
+        assert window._reading_fit_mode == "width"
+        top, _bottom = vertical_gaps(window)
+        assert top == pytest.approx(READING_PAGE_TOP_MARGIN, abs=1.0)
+
+    def test_resize_keeps_short_page_centered(self, qapp, window, workdir):
+        path = make_short_landscape_pdf(os.path.join(workdir, "short_resize.pdf"))
+        enter_reading(qapp, window, path)
+        pv = window._page_view
+        assert pv._align_page == 0
+        window.resize(1120, 720)
+        pump(qapp, 4, 0.02)
+        assert wait_until(qapp, lambda: window._zoom == pytest.approx(window._compute_reading_fit_width(), rel=1e-3))
+        pump(qapp, 2, 0.01)
+        assert pv._align_page == 0, "窗口缩放重算后仍应保持对齐状态"
+        rect = pv.canvas().page_rects()[0]
+        if rect.height() + 2 * MARGIN <= pv.viewport().height():
+            top, bottom = vertical_gaps(window)
+            assert top == pytest.approx(bottom, abs=1.5), "缩放窗口后短页仍应垂直居中"
+        else:
+            top, _bottom = vertical_gaps(window)
+            assert top == pytest.approx(READING_PAGE_TOP_MARGIN, abs=1.0)
+
+    def test_scroll_or_anchor_zoom_clears_alignment(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        pv = window._page_view
+        assert pv._align_page == 0
+        # 键盘锚点缩放（+ 键以视口中心缩放）：解除页面对齐
+        QTest.keyClick(pv, Qt.Key_Equal)
+        pump(qapp, 2, 0.01)
+        assert pv._align_page is None, "锚点缩放后不应再强制对齐页顶"
+        # 适宽重新对齐
+        window.fit_width()
+        pump(qapp)
+        assert pv._align_page == window._current_page
+        # 平滑滚动：解除页面对齐
+        QTest.keyClick(pv, Qt.Key_Down)
+        pump(qapp, 2, 0.005)
+        assert pv._align_page is None
+        settle_smooth(qapp, window)
+        # 翻页（← → / 悬浮条）：重新对齐到目标页
+        QTest.keyClick(pv, Qt.Key_Right)
+        pump(qapp, 2, 0.005)
+        assert pv._align_page == window._current_page == 1
+        top, _bottom = vertical_gaps(window)
+        assert top == pytest.approx(READING_PAGE_TOP_MARGIN, abs=1.0)
+
+# ======================================================================
+# 8. 悬浮条随阅读滚动方向滑出 / 滑回
+# ======================================================================
+class TestReadingBarSlide:
+    """v1.6.2：向下阅读时悬浮条向下滑出隐退，向上返回时重新滑回。"""
+
+    def test_scroll_down_slides_bar_out_scroll_up_slides_back(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        bar = window._reading_bar
+        pv = window._page_view
+        assert bar.isVisible() and window._reading_bar_slide == pytest.approx(1.0)
+        shown_y = bar.y()
+        pos = QPointF(pv.viewport().width() / 2.0, 300.0)
+        # 向下滚动（angleDelta 负值）→ 悬浮条向下滑出并最终隐藏
+        send_wheel(window, qapp, wheel_event(window, pos, angle=QPoint(0, -120)))
+        assert not window._reading_bar_target_visible
+        assert wait_until(qapp, lambda: not bar.isVisible(), timeout=1.5, interval=0.01), "向下滚动后悬浮条应滑出隐藏"
+        assert window._reading_bar_slide == pytest.approx(0.0, abs=1e-3)
+        assert bar.y() >= window.height() - 1, "隐藏后悬浮条应位于窗口底边之外"
+        settle_smooth(qapp, window)
+        # 向上滚动（angleDelta 正值）→ 悬浮条向上滑回原位置
+        send_wheel(window, qapp, wheel_event(window, pos, angle=QPoint(0, 120)))
+        assert bar.isVisible(), "向上返回时悬浮条应立即开始滑入"
+        assert window._reading_bar_target_visible
+        assert wait_until(qapp, lambda: window._reading_bar_slide == pytest.approx(1.0, abs=1e-3), timeout=1.5), \
+            "向上滚动后悬浮条应滑回完全显示"
+        assert bar.isVisible()
+        assert bar.y() == pytest.approx(shown_y, abs=1)
+        # 回到显示状态后再向上滚动：保持显示
+        send_wheel(window, qapp, wheel_event(window, pos, angle=QPoint(0, 120)))
+        pump(qapp, 2, 0.01)
+        assert bar.isVisible() and window._reading_bar_target_visible
+        settle_smooth(qapp, window)
+
+    def test_slide_down_is_animated_not_instant(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        bar = window._reading_bar
+        pv = window._page_view
+        shown_y = bar.y()
+        pos = QPointF(pv.viewport().width() / 2.0, 300.0)
+        send_wheel(window, qapp, wheel_event(window, pos, angle=QPoint(0, -120)))
+        assert window._reading_bar_anim.state() == QAbstractAnimation.Running, "滑出应使用动画而不是立即隐藏"
+        assert bar.isVisible(), "动画过程中悬浮条仍应可见（正在滑出）"
+        samples = []
+        deadline = time.time() + 1.5
+        while time.time() < deadline:
+            qapp.processEvents()
+            samples.append((window._reading_bar_slide, bar.y()))
+            if not bar.isVisible():
+                break
+            time.sleep(0.01)
+        assert not bar.isVisible(), "动画结束后应隐藏"
+        mid = [y for slide, y in samples if 0.02 < slide < 0.98]
+        assert mid, "应采样到处于滑出中途的位置"
+        assert all(y > shown_y for y in mid), "滑出过程中悬浮条应持续向下移动"
+        assert max(mid) > shown_y + 8, "中途位置应明显低于静止位置"
+        assert samples[-1][0] == pytest.approx(0.0, abs=1e-3)
+        settle_smooth(qapp, window)
+
+    def test_keyboard_scroll_down_hides_and_up_restores(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        bar = window._reading_bar
+        pv = window._page_view
+        QTest.keyClick(pv, Qt.Key_Space)
+        assert wait_until(qapp, lambda: not bar.isVisible(), timeout=1.5, interval=0.01), "空格向下翻屏应让悬浮条隐退"
+        settle_smooth(qapp, window)
+        QTest.keyClick(pv, Qt.Key_Space, Qt.ShiftModifier)
+        assert wait_until(qapp, lambda: window._reading_bar_slide == pytest.approx(1.0, abs=1e-3), timeout=1.5)
+        assert bar.isVisible(), "Shift+空格向上翻屏应让悬浮条滑回"
+        settle_smooth(qapp, window)
+
+    def test_arrow_keys_direction_controls_bar(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        bar = window._reading_bar
+        pv = window._page_view
+        QTest.keyClick(pv, Qt.Key_Down)
+        assert wait_until(qapp, lambda: not bar.isVisible(), timeout=1.5, interval=0.01)
+        settle_smooth(qapp, window)
+        QTest.keyClick(pv, Qt.Key_Up)
+        assert wait_until(qapp, lambda: bar.isVisible() and window._reading_bar_slide == pytest.approx(1.0, abs=1e-3), timeout=1.5)
+        settle_smooth(qapp, window)
+
+    def test_small_reverse_scrub_does_not_resurrect_bar(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        bar = window._reading_bar
+        pv = window._page_view
+        pos = QPointF(pv.viewport().width() / 2.0, 300.0)
+        send_wheel(window, qapp, wheel_event(window, pos, angle=QPoint(0, -120)))
+        assert wait_until(qapp, lambda: not bar.isVisible(), timeout=1.5, interval=0.01)
+        settle_smooth(qapp, window)
+        # 触控板惯性回弹的细小反向位移（累计 < 18px）：悬浮条保持隐藏，避免闪烁
+        for _ in range(3):
+            send_wheel(window, qapp, wheel_event(window, pos, pixel=QPoint(0, 5)))
+            pump(qapp, 2, 0.01)
+            assert not window._reading_bar_target_visible and not bar.isVisible()
+        settle_smooth(qapp, window)
+        # 持续向上滚动累计超过阈值 → 悬浮条滑回
+        for _ in range(4):
+            send_wheel(window, qapp, wheel_event(window, pos, pixel=QPoint(0, 5)))
+            pump(qapp, 1, 0.01)
+        assert wait_until(qapp, lambda: bar.isVisible() and window._reading_bar_target_visible, timeout=1.5, interval=0.01)
+        assert wait_until(qapp, lambda: window._reading_bar_slide == pytest.approx(1.0, abs=1e-3), timeout=1.5)
+        settle_smooth(qapp, window)
+
+    def test_idle_hide_animates_downward(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        bar = window._reading_bar
+        window._on_reading_idle()
+        assert window._reading_bar_anim.state() == QAbstractAnimation.Running, "闲置隐藏也应播放向下滑出动画"
+        assert bar.isVisible(), "动画进行中控件仍可见"
+        assert wait_until(qapp, lambda: not bar.isVisible(), timeout=1.5, interval=0.01)
+        assert window._reading_bar_slide == pytest.approx(0.0, abs=1e-3)
+        # 鼠标活动：重新滑入
+        window._on_reading_activity()
+        assert bar.isVisible()
+        assert wait_until(qapp, lambda: window._reading_bar_slide == pytest.approx(1.0, abs=1e-3), timeout=1.5)
+        assert bar.isVisible()
+
+    def test_activity_interrupts_slide_out_and_returns(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        bar = window._reading_bar
+        window._on_reading_idle()
+        pump(qapp, 1, 0.03)
+        # 滑出中途又移动鼠标：应从当前位置滑回并保持显示
+        window._on_reading_activity()
+        assert bar.isVisible() and window._reading_bar_target_visible
+        assert wait_until(qapp, lambda: window._reading_bar_slide == pytest.approx(1.0, abs=1e-3), timeout=1.5)
+        pump(qapp, 3, 0.02)
+        assert bar.isVisible() and window._reading_bar_target_visible
+
+    def test_focus_search_restores_hidden_bar_immediately(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        bar = window._reading_bar
+        pv = window._page_view
+        window._on_reading_scroll_intent(0.0, 80.0)
+        assert wait_until(qapp, lambda: not bar.isVisible(), timeout=1.5, interval=0.01)
+        window.focus_search()
+        pump(qapp, 2, 0.005)
+        assert bar.isVisible() and window._reading_bar_target_visible, "Ctrl+F 查找应立刻恢复隐藏的悬浮条"
+        if not bar.search_has_focus():
+            pytest.skip("当前桌面会话无法把焦点交给查找框")
+        assert window._reading_idle_timer.isActive()
+        window._page_view.setFocus()
+        pump(qapp, 2, 0.005)
+        settle_smooth(qapp, window)
+
+    def test_pan_direction_also_slides_bar(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        bar = window._reading_bar
+        pv = window._page_view
+        assert pv.verticalScrollBar().maximum() > 200
+        pv.pan_by(0.0, 40.0)      # 内容向上（往下阅读）→ 悬浮条滑出
+        assert wait_until(qapp, lambda: not bar.isVisible(), timeout=1.5, interval=0.01)
+        pv.pan_by(0.0, -60.0)     # 往回拖 → 悬浮条滑回
+        assert wait_until(qapp, lambda: bar.isVisible() and window._reading_bar_slide == pytest.approx(1.0, abs=1e-3), timeout=1.5)
+
+    def test_page_buttons_do_not_hide_bar(self, qapp, window, workdir):
+        path = make_blank_text_pdf(os.path.join(workdir, "slide_pages.pdf"), 4)
+        enter_reading(qapp, window, path)
+        bar = window._reading_bar
+        bar.nextPageRequested.emit()
+        pump(qapp, 3, 0.02)
+        assert bar.isVisible() and window._reading_bar_target_visible, "点悬浮条翻页不应让悬浮条消失"
+        bar.prevPageRequested.emit()
+        pump(qapp, 3, 0.02)
+        assert bar.isVisible() and window._reading_bar_target_visible
+
+    def test_resize_while_bar_hidden_stays_hidden(self, qapp, window):
+        enter_reading(qapp, window, SAMPLE_ZH)
+        bar = window._reading_bar
+        window._on_reading_scroll_intent(0.0, 80.0)
+        assert wait_until(qapp, lambda: not bar.isVisible(), timeout=1.5, interval=0.01)
+        window.resize(1120, 720)
+        pump(qapp, 4, 0.02)
+        assert not bar.isVisible() and not window._reading_bar_target_visible
+        assert window._reading_bar_slide == pytest.approx(0.0, abs=1e-3)
+        window._on_reading_activity()
+        assert wait_until(qapp, lambda: window._reading_bar_slide == pytest.approx(1.0, abs=1e-3), timeout=1.5)
+        bar.adjustSize()
+        assert bar.y() == pytest.approx(max(6, window.height() - bar.height() - 22), abs=1)
+        assert abs(bar.x() - max(6, (window.width() - bar.width()) // 2)) <= 2

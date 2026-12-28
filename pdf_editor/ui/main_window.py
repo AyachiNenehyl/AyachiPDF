@@ -12,7 +12,18 @@ import os
 import time
 
 import pymupdf
-from PySide6.QtCore import QEvent, QEventLoop, QPointF, QRectF, QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import (
+    QEvent,
+    QEventLoop,
+    QEasingCurve,
+    QPointF,
+    QRectF,
+    QSettings,
+    QSize,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+)
 from PySide6.QtGui import QAction, QActionGroup, QCloseEvent, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -29,6 +40,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QStackedWidget,
     QStatusBar,
+    QTabBar,
     QTabWidget,
     QToolBar,
     QVBoxLayout,
@@ -64,6 +76,7 @@ from pdf_editor.ui import reading
 from pdf_editor.ui import theme
 from pdf_editor.ui.page_view import MARGIN, PageView, ZOOM_MAX, ZOOM_MIN
 from pdf_editor.ui.layer_panel import LayerPanel
+from pdf_editor.ui.note_popup import NotePopup
 from pdf_editor.ui.property_panel import PropertyPanel
 from pdf_editor.ui.thumbnail_panel import ThumbnailPanel
 from pdf_editor.ui.tool_panel import AnnotationPanel, ToolOptionsPanel
@@ -75,6 +88,10 @@ DEFAULT_HEIGHT = 860
 # 仅阅读模式：鼠标静止后自动隐藏悬浮条与光标的时间、悬浮条距底边距离、顶部进度条高度
 READING_IDLE_MS = 2200
 READING_BAR_MARGIN = 22
+READING_BAR_ANIM_MS = 190            # 悬浮条滑出 / 滑回的动画时长
+READING_BAR_SLIDE_OUT = 14           # 滑出隐藏时多滑出窗口底边的距离（圆角 / 边框完全出屏）
+READING_WAKE_DISTANCE_PX = 80.0      # 悬浮条隐藏后鼠标需移动超过该距离才重新唤醒（防轻微游动误触发）
+READING_SCROLL_SWITCH_PX = 18.0      # 反向滚动累计超过该位移才切换悬浮条状态（防触控板惯性抖动）
 READING_PROGRESS_HEIGHT = 3
 READING_HINT_MS = 3600
 READING_TOGGLE_GUARD_S = 0.35
@@ -82,7 +99,7 @@ READING_HINT_TEXT = (
     "仅阅读模式 · Esc 或 F11 退出 · 按住拖动平移 · 滚轮或双指滑动翻页 · "
     "捏合或 Ctrl+滚轮缩放 · 空格翻屏"
 )
-EDITABLE_TOOLS = ("select", "text", "edit_text", "highlight", "ink", "shape", "image", "note")
+EDITABLE_TOOLS = ("select", "text", "edit_text", "highlight", "ink", "shape", "smart_pen", "image", "note")
 
 
 class MainWindow(QMainWindow):
@@ -90,7 +107,11 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.document = PdfDocument()
+        # 多标签文档：当前文档统一通过 self.document 属性访问（兼容全部既有代码）
+        self._documents: list[PdfDocument] = [PdfDocument()]
+        self._doc_index: int = 0
+        self._doc_states: list[dict] = [{}]
+        self._tab_syncing: bool = False
         self._settings = QSettings(APP_ORG, APP_NAME)
         self._recent: list[str] = self._load_recent()
 
@@ -160,6 +181,17 @@ class MainWindow(QMainWindow):
         self._update_ui_state()
         self._show_welcome()
 
+    @property
+    def document(self) -> PdfDocument:
+        """当前标签页的文档（多标签；无任何打开文档时返回一个未打开的占位文档）。"""
+        if not self._documents:
+            self._documents = [PdfDocument()]
+            self._doc_states = [{}]
+            self._doc_index = 0
+        if self._doc_index < 0 or self._doc_index >= len(self._documents):
+            self._doc_index = max(0, len(self._documents) - 1)
+        return self._documents[self._doc_index]
+
     # ==================================================================
     # 界面搭建
     # ==================================================================
@@ -172,6 +204,27 @@ class MainWindow(QMainWindow):
         self._center = QStackedWidget()
         self._center.addWidget(self._welcome)
         self._center.addWidget(self._page_view)
+
+        # 多文档标签栏（放在中间视图上方：不改动 _splitter 的三栏结构）
+        self._tab_bar = QTabBar()
+        self._tab_bar.setExpanding(False)
+        self._tab_bar.setTabsClosable(True)
+        self._tab_bar.setMovable(False)
+        self._tab_bar.setDrawBase(True)
+        self._tab_bar.setElideMode(Qt.ElideRight)
+        self._tab_bar.setUsesScrollButtons(True)
+        self._tab_bar.setMinimumHeight(28)
+        self._tab_bar.setToolTip("多标签：可同时打开多个 PDF，点击标签切换，点 × 关闭")
+        self._tab_bar.currentChanged.connect(self._on_tab_changed)
+        self._tab_bar.tabCloseRequested.connect(self._on_tab_close_requested)
+        self._tab_bar.hide()
+        self._center_wrap = QWidget()
+        center_layout = QVBoxLayout(self._center_wrap)
+        center_layout.setContentsMargins(0, 0, 0, 0)
+        center_layout.setSpacing(0)
+        center_layout.addWidget(self._tab_bar)
+        center_layout.addWidget(self._center, 1)
+        self._note_popup = NotePopup(self._center_wrap)
 
         self._tools = ToolOptionsPanel()
         self._layers = LayerPanel()
@@ -194,7 +247,7 @@ class MainWindow(QMainWindow):
 
         self._splitter = QSplitter(Qt.Horizontal)
         self._splitter.addWidget(self._thumbnails)
-        self._splitter.addWidget(self._center)
+        self._splitter.addWidget(self._center_wrap)
         self._splitter.addWidget(right_panel)
         self._splitter.setStretchFactor(0, 0)
         self._splitter.setStretchFactor(1, 1)
@@ -222,6 +275,19 @@ class MainWindow(QMainWindow):
         self._reading_idle_timer = QTimer(self)
         self._reading_idle_timer.setSingleShot(True)
         self._reading_idle_timer.timeout.connect(self._on_reading_idle)
+        # 悬浮条滑出 / 滑回动画：slide=1 完全显示，slide=0 完全滑出窗口底边
+        self._reading_bar_slide: float = 1.0
+        self._reading_bar_target_visible: bool = False
+        self._reading_bar_anim = QVariantAnimation(self)
+        self._reading_bar_anim.setDuration(READING_BAR_ANIM_MS)
+        self._reading_bar_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._reading_bar_anim.valueChanged.connect(self._on_reading_bar_slide_changed)
+        self._reading_bar_anim.finished.connect(self._on_reading_bar_slide_finished)
+        # 滚动方向状态：+1 向下阅读（悬浮条隐退）/ -1 向上返回（悬浮条滑回）
+        self._reading_scroll_last_dir: int = 0
+        self._reading_scroll_opposite: float = 0.0
+        # 悬浮条隐藏后的鼠标唤醒基准位置：移动距离超过阈值才重新升起悬浮条
+        self._reading_move_anchor: QPointF | None = None
 
     def _build_welcome(self) -> QWidget:
         """空状态欢迎页：应用名、打开按钮、拖拽与快捷键提示、最近文件。"""
@@ -332,6 +398,8 @@ class MainWindow(QMainWindow):
         self.act_new = self._make_action("新建空白文档", "new", "Ctrl+N", "新建一个只含空白页的 PDF 文档",
                                          handler=self.new_document, register=False)
         self.act_open = self._make_action("打开…", "open", "Ctrl+O", "打开 PDF 文件（Ctrl+O）", handler=self.open_file_dialog, register=False)
+        self.act_close_tab = self._make_action("关闭当前标签页", None, "Ctrl+W", "关闭当前标签页（Ctrl+W）",
+                                               handler=self.close_current_tab, register=False)
         self.act_save = self._make_action("保存", "save", "Ctrl+S", "保存到当前文件（Ctrl+S）", handler=self.save)
         self.act_save_as = self._make_action("另存为…", "save_as", "Ctrl+Shift+S", "另存为新文件（Ctrl+Shift+S）", handler=self.save_as, icon_text="另存")
         self.act_export = self._make_action("导出为图片…", "export", None, "把页面导出为 PNG/JPG 图片", handler=self.export_images, icon_text="导图")
@@ -353,6 +421,7 @@ class MainWindow(QMainWindow):
             ("highlight", "高亮", "highlight", "高亮工具：拖动选择文字区域添加高亮"),
             ("ink", "画笔", "ink", "画笔工具：按住拖动绘制手绘墨迹"),
             ("shape", "形状", "shape", "形状工具：拖动绘制矩形/椭圆/直线/箭头"),
+            ("smart_pen", "智能笔", "smart_pen", "智能笔（文具）：随手画，自动修正为标准直线 / 圆 / 矩形 / 箭头"),
             ("image", "图片", "image", "图片工具：点击或拖拽放置图片 / 电子签名"),
             ("note", "便签", "note", "便签工具：在页面上点击放置便签批注"),
             ("edit_text", "改文字", "edit_text", "编辑原有文字：点击页面上的文字行进行修改"),
@@ -411,6 +480,7 @@ class MainWindow(QMainWindow):
         file_menu = bar.addMenu("文件(&F)")
         file_menu.addAction(self.act_new)
         file_menu.addAction(self.act_open)
+        file_menu.addAction(self.act_close_tab)
         self._recent_menu = file_menu.addMenu("最近打开")
         file_menu.addSeparator()
         file_menu.addAction(self.act_save)
@@ -427,7 +497,7 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(self.act_undo)
         edit_menu.addAction(self.act_redo)
         edit_menu.addSeparator()
-        for key in ("select", "text", "edit_text", "highlight", "ink", "shape", "image", "note"):
+        for key in ("select", "text", "edit_text", "highlight", "ink", "shape", "smart_pen", "image", "note"):
             edit_menu.addAction(self._tool_actions[key])
         edit_menu.addSeparator()
         edit_menu.addAction(self.act_search)
@@ -498,7 +568,7 @@ class MainWindow(QMainWindow):
             primary.addAction(action)
 
         secondary = self._create_toolbar("工具与视图")
-        for key in ("select", "text", "edit_text", "highlight", "ink", "shape", "image", "note"):
+        for key in ("select", "text", "edit_text", "highlight", "ink", "shape", "smart_pen", "image", "note"):
             secondary.addAction(self._tool_actions[key])
         secondary.addAction(self.act_watermark)
         secondary.addSeparator()
@@ -567,6 +637,9 @@ class MainWindow(QMainWindow):
         self._page_view.shapeRequested.connect(self._on_shape_requested)
         self._page_view.imageRequested.connect(self._on_image_requested)
         self._page_view.noteRequested.connect(self._on_note_requested)
+        self._page_view.noteClicked.connect(self._on_note_clicked)
+        self._page_view.blankDoubleClicked.connect(self._on_blank_double_clicked)
+        self._page_view.smartShapeRequested.connect(self._on_smart_shape_requested)
         self._page_view.editTextRequested.connect(self._on_edit_text_requested)
         self._page_view.editSourceTextRequested.connect(self._on_edit_source_text_requested)
         self._page_view.editOverlayTextRequested.connect(self._on_edit_overlay_text_requested)
@@ -597,6 +670,8 @@ class MainWindow(QMainWindow):
 
         self._annotations.jumpRequested.connect(self._on_annotation_jump)
         self._annotations.deleteRequested.connect(self._on_annotation_delete)
+        self._note_popup.replySubmitted.connect(self._on_note_reply_submitted)
+        self._note_popup.deleteRequested.connect(self._on_note_delete_requested)
 
         self._layers.objectSelected.connect(self._on_layer_object_selected)
         self._layers.visibilityToggled.connect(self._on_layer_visibility)
@@ -609,6 +684,7 @@ class MainWindow(QMainWindow):
         # 仅阅读模式：画布锚点缩放 / 双击适宽整页 / 底部悬浮条 / 顶部进度条
         self._page_view.zoomAtRequested.connect(self._on_zoom_at_requested)
         self._page_view.doubleClicked.connect(self._on_reading_double_clicked)
+        self._page_view.scrollIntent.connect(self._on_reading_scroll_intent)
         self._page_view.verticalScrollBar().valueChanged.connect(self._update_reading_progress)
         bar = self._reading_bar
         bar.prevPageRequested.connect(self._on_reading_prev_page)
@@ -675,7 +751,11 @@ class MainWindow(QMainWindow):
             for path in existing:
                 action = QAction(self._shorten_path(path), self)
                 action.setToolTip(path)
-                action.triggered.connect(lambda _checked=False, p=path: self.open_path(p))
+                action.triggered.connect(
+                    lambda _checked=False, p=path: self.open_path(
+                        p, new_tab=self.document.is_open
+                    )
+                )
                 self._recent_menu.addAction(action)
 
         self._welcome_recent.clear()
@@ -692,7 +772,181 @@ class MainWindow(QMainWindow):
         """点击欢迎页最近文件条目。"""
         path = item.data(Qt.UserRole)
         if path:
-            self.open_path(str(path))
+            self.open_path(str(path), new_tab=self.document.is_open)
+
+    # ==================================================================
+    # 多文档标签页
+    # ==================================================================
+    def _save_tab_state(self) -> None:
+        """保存当前文档标签页的视图状态（页码 / 缩放 / 选区 / 查找）。"""
+        if not hasattr(self, "_doc_states"):
+            return
+        while len(self._doc_states) < len(self._documents):
+            self._doc_states.append({})
+        idx = self._doc_index
+        if 0 <= idx < len(self._doc_states):
+            self._doc_states[idx] = {
+                "page": int(self._current_page),
+                "zoom": float(self._zoom),
+                "selected": list(self._selected_objects),
+                "search_term": str(self._search_term),
+            }
+
+    def _sync_tab_bar(self) -> None:
+        """按当前打开的文档重建标签栏（标题 / 当前标签 / 显隐）。"""
+        if not hasattr(self, "_tab_bar"):
+            return
+        self._tab_syncing = True
+        try:
+            self._tab_bar.blockSignals(True)
+            while self._tab_bar.count() > 0:
+                self._tab_bar.removeTab(0)
+            for index, doc in enumerate(self._documents):
+                if not doc.is_open:
+                    continue
+                title = doc.file_name + (" *" if doc.is_dirty else "")
+                tab = self._tab_bar.addTab(title)
+                self._tab_bar.setTabToolTip(tab, getattr(doc, "path", "") or doc.file_name)
+                if index == self._doc_index:
+                    self._tab_bar.setCurrentIndex(tab)
+            self._tab_bar.blockSignals(False)
+        finally:
+            self._tab_syncing = False
+        self._update_tab_bar_visibility()
+
+    def _sync_tab_titles(self) -> None:
+        """轻量更新标签文字（文件名 + 未保存星号），不重建标签。"""
+        if not hasattr(self, "_tab_bar"):
+            return
+        self._tab_syncing = True
+        try:
+            self._tab_bar.blockSignals(True)
+            tab = 0
+            for index, doc in enumerate(self._documents):
+                if not doc.is_open:
+                    continue
+                if tab < self._tab_bar.count():
+                    self._tab_bar.setTabText(tab, doc.file_name + (" *" if doc.is_dirty else ""))
+                if index == self._doc_index and tab < self._tab_bar.count():
+                    if self._tab_bar.currentIndex() != tab:
+                        self._tab_bar.setCurrentIndex(tab)
+                tab += 1
+            self._tab_bar.blockSignals(False)
+        finally:
+            self._tab_syncing = False
+        self._update_tab_bar_visibility()
+
+    def _update_tab_bar_visibility(self) -> None:
+        """标签栏只在有打开的文档且不处于仅阅读模式时显示。"""
+        if not hasattr(self, "_tab_bar"):
+            return
+        has_tabs = any(doc.is_open for doc in getattr(self, "_documents", []))
+        self._tab_bar.setVisible(bool(has_tabs and not getattr(self, "_reading_mode", False)))
+
+    def _on_tab_changed(self, index: int) -> None:
+        """用户点击标签：切换到对应文档。"""
+        if self._tab_syncing or index < 0:
+            return
+        self._switch_to_doc(index)
+
+    def _on_tab_close_requested(self, index: int) -> None:
+        """用户点击标签 ×：确认保存后关闭该标签。"""
+        self._close_doc_at(index)
+
+    def _switch_to_doc(self, index: int) -> bool:
+        """切换到指定文档标签（保存当前视图状态并恢复目标状态）。"""
+        if index < 0 or index >= len(self._documents) or index == self._doc_index:
+            return False
+        self._save_tab_state()
+        self._doc_index = index
+        if hasattr(self, "_note_popup") and self._note_popup.isVisible():
+            self._note_popup.close_popup()
+        doc = self.document
+        self._selected_objects = []
+        self._reset_search()
+        if not doc.is_open:
+            self._page_view.set_document(None)
+            self._thumbnails.set_document(None)
+            self._show_welcome()
+            self._update_ui_state()
+            self._sync_tab_titles()
+            return True
+        state = self._doc_states[index] if index < len(self._doc_states) else {}
+        self._current_page = max(0, min(int(state.get("page", 0) or 0), max(0, doc.page_count - 1)))
+        self._zoom = float(state.get("zoom", 1.0) or 1.0)
+        self._enter_document_view(keep_zoom=True)
+        selected = state.get("selected") or []
+        if selected:
+            self._apply_object_selection(list(selected))
+            self._refresh_selection_rects()
+        self._page_view.goto_page(self._current_page)
+        self._set_status(f"已切换到：{doc.file_name}")
+        self._sync_tab_titles()
+        return True
+
+    def _close_doc_at(self, index: int) -> bool:
+        """关闭指定标签页文档（当前未保存修改会先询问保存）。"""
+        if index < 0 or index >= len(self._documents):
+            return False
+        if index != self._doc_index:
+            self._switch_to_doc(index)
+        if not self._confirm_discard():
+            return False
+        if hasattr(self, "_note_popup") and self._note_popup.isVisible():
+            self._note_popup.close_popup()
+        doc = self.document
+        try:
+            doc.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self._documents.pop(index)
+        if index < len(self._doc_states):
+            self._doc_states.pop(index)
+        self._selected_objects = []
+        self._page_view.set_selection_marks([])
+        self._reset_search()
+        if not self._documents:
+            self._documents = [PdfDocument()]
+            self._doc_states = [{}]
+            self._doc_index = 0
+            self._page_view.set_document(None)
+            self._thumbnails.set_document(None)
+            self._annotations.set_annotations([])
+            self._show_welcome()
+            self._update_ui_state()
+            self._sync_tab_bar()
+            return True
+        self._doc_index = min(index, len(self._documents) - 1)
+        state = self._doc_states[self._doc_index]
+        self._current_page = int(state.get("page", 0) or 0)
+        self._zoom = float(state.get("zoom", 1.0) or 1.0)
+        if self.document.is_open:
+            self._enter_document_view(keep_zoom=True)
+            self._page_view.goto_page(self._current_page)
+        else:
+            self._show_welcome()
+            self._update_ui_state()
+        self._sync_tab_bar()
+        self._set_status(f"已关闭标签页，当前：{self.document.file_name}" if self.document.is_open else "请打开一个 PDF 文件")
+        return True
+
+    def close_current_tab(self) -> None:
+        """关闭当前标签页。"""
+        self._close_doc_at(self._doc_index)
+
+    def _open_input_many(self, paths: list[str]) -> None:
+        """依次打开多个文件：已有打开的文档时全部新开标签页（多开，不覆盖当前文档）。
+
+        仅当当前没有打开任何文档时，第一个文件才填入占位标签页，其余文件仍各开新标签。
+        """
+        cleaned = [p for p in paths if p]
+        if not cleaned:
+            return
+        for index, path in enumerate(cleaned):
+            if index == 0 and not self.document.is_open:
+                self.open_input_file(path, confirm=False)
+            else:
+                self.open_input_file(path, confirm=False, new_tab=True)
 
     # ==================================================================
     # 界面状态
@@ -700,6 +954,8 @@ class MainWindow(QMainWindow):
     def _show_welcome(self) -> None:
         """显示欢迎页（无文档时）。"""
         self._center.setCurrentWidget(self._welcome)
+        if hasattr(self, "_note_popup") and self._note_popup.isVisible():
+            self._note_popup.close_popup()
 
     def _update_ui_state(self) -> None:
         """根据文档状态刷新标题、按钮可用性与状态栏。"""
@@ -723,6 +979,7 @@ class MainWindow(QMainWindow):
             self.setWindowTitle(APP_NAME)
             self._page_spin.setRange(1, 1)
             self._page_total_label.setText("/ 共 0 页")
+        self._sync_tab_titles()
         self._zoom_label.setText(f"缩放 {int(round(self._zoom * 100))}%")
         self._update_reading_bar()
         # 有文档时不在此处覆盖状态栏：各操作处理器会写入“已旋转 / 已删除 / 已添加水印”等
@@ -742,11 +999,31 @@ class MainWindow(QMainWindow):
             self.document.close()
             self._selected_objects = []
             self._page_view.set_selection_marks([])
+            if hasattr(self, "_note_popup") and self._note_popup.isVisible():
+                self._note_popup.close_popup()
+            if len(self._documents) > 1:
+                self._documents.pop(self._doc_index)
+                if self._doc_index < len(self._doc_states):
+                    self._doc_states.pop(self._doc_index)
+                self._doc_index = min(self._doc_index, len(self._documents) - 1)
+                state = self._doc_states[self._doc_index] if self._doc_index < len(self._doc_states) else {}
+                self._current_page = int(state.get("page", 0) or 0)
+                self._zoom = float(state.get("zoom", 1.0) or 1.0)
+                self._reset_search()
+                if self.document.is_open:
+                    self._enter_document_view(keep_zoom=True)
+                    self._page_view.goto_page(self._current_page)
+                else:
+                    self._show_welcome()
+                    self._update_ui_state()
+                self._sync_tab_bar()
+                return
             self._thumbnails.set_document(None)
             self._annotations.set_annotations([])
             self._page_view.set_document(None)
             self._show_welcome()
             self._update_ui_state()
+            self._sync_tab_bar()
             return
         if self._current_page >= count:
             self._current_page = count - 1
@@ -765,6 +1042,7 @@ class MainWindow(QMainWindow):
         self._layers.set_selected_keys([obj.key for obj in self._selected_objects])
         self._refresh_properties()
         self._update_char_count()
+        self._refresh_note_popup()
         if self._search_term and self._search_hits:
             self._run_search(self._search_term, advance=False)
         else:
@@ -827,42 +1105,66 @@ class MainWindow(QMainWindow):
         return choice == "discard"
 
     def open_file_dialog(self) -> None:
-        """弹出文件对话框打开 PDF 或 DOCX（DOCX 自动转换）。"""
-        if not self._confirm_discard():
-            return
+        """弹出文件对话框打开 PDF 或 DOCX（支持多选；已有打开的文档时每个文件都新开标签页）。"""
         start_dir = self._last_dir or os.path.expanduser("~")
-        path, _filter = QFileDialog.getOpenFileName(
-            self, "打开 PDF / DOCX 文件", start_dir,
-            "PDF 或 DOCX 文件 (*.pdf *.docx);;PDF 文件 (*.pdf);;Word 文档 (*.docx);;所有文件 (*.*)",
+        file_filter = (
+            "PDF 或 DOCX 文件 (*.pdf *.docx);;PDF 文件 (*.pdf);;Word 文档 (*.docx);;所有文件 (*.*)"
         )
-        if not path:
+        get_names = getattr(QFileDialog, "getOpenFileNames", None)
+        paths: list[str] = []
+        if callable(get_names):
+            chosen, _filter = get_names(self, "打开 PDF / DOCX 文件", start_dir, file_filter)
+            if isinstance(chosen, str):
+                paths = [chosen] if chosen else []
+            else:
+                paths = [p for p in (chosen or []) if p]
+        else:
+            path, _filter = QFileDialog.getOpenFileName(
+                self, "打开 PDF / DOCX 文件", start_dir, file_filter
+            )
+            paths = [path] if path else []
+        if not paths:
             return
-        self.open_input_file(path, confirm=False)
+        self._open_input_many(paths)
 
     def new_document(self) -> None:
-        """新建空白文档。"""
-        if not self._confirm_discard():
-            return
+        """新建空白文档（已有打开的文档时在新标签页中新建）。"""
+        added_tab = False
+        if self.document.is_open:
+            self._save_tab_state()
+            self._documents.append(PdfDocument())
+            self._doc_states.append({})
+            self._doc_index = len(self._documents) - 1
+            added_tab = True
         try:
             self.document.new_blank()
         except Exception as exc:  # noqa: BLE001
+            if added_tab:
+                self._documents.pop()
+                self._doc_states.pop()
+                self._doc_index = min(self._doc_index, len(self._documents) - 1)
             dialogs.error(self, "新建失败", f"无法新建文档：\n{exc}")
             return
         self._reset_search()
         self._current_page = 0
+        self._zoom = 1.0
         self._enter_document_view()
+        self._sync_tab_bar()
         self._set_status("已新建空白文档（Ctrl+S 可保存）")
 
-    def _enter_document_view(self) -> None:
-        """切换到文档视图并初始化各面板。"""
+    def _enter_document_view(self, *, keep_zoom: bool = False) -> None:
+        """切换到文档视图并初始化各面板（keep_zoom=True 时保留 self._zoom 用于标签切换）。"""
         self._center.setCurrentWidget(self._page_view)
         self._selected_objects = []
         self._page_view.set_selection_marks([])
         self._page_view.set_document(self.document)
         self._thumbnails.set_document(self.document, self._current_page)
         self._page_view.set_current_page(self._current_page)
-        self._zoom = self._compute_reading_fit_width() if self._reading_mode else self._compute_fit_width()
-        self._page_view.set_zoom(self._zoom)
+        if not keep_zoom:
+            self._zoom = self._compute_reading_fit_width() if self._reading_mode else self._compute_fit_width()
+            self._page_view.set_zoom(self._zoom)
+        else:
+            self._page_view.set_zoom(self._zoom)
         if self._reading_mode:
             self._reading_fit_mode = "width"
         self._page_view.set_tool(self._canvas_tool(self._tool))
@@ -874,49 +1176,78 @@ class MainWindow(QMainWindow):
         self._update_ui_state()
         self._page_view.goto_page(self._current_page)
 
-    def open_path(self, path: str, password: str | None = None, *, confirm: bool = True) -> bool:
+    def open_path(self, path: str, password: str | None = None, *, confirm: bool = True,
+                  new_tab: bool | None = None) -> bool:
         """打开指定路径的 PDF（含密码重试流程）。
 
         Args:
             path: PDF 路径。
             password: 可选密码（通常不需传，由交互流程收集）。
             confirm: 是否先确认放弃当前未保存修改（上层入口已确认时传 False 避免重复弹窗）。
+            new_tab: True 强制在新标签页打开；None / False 替换当前标签页内容（兼容旧行为）。
 
         Returns:
             是否成功打开。
         """
         if not path:
             return False
-        if confirm and not self._confirm_discard():
-            return False
+        placeholder_open = not self.document.is_open
+        if new_tab and not placeholder_open:
+            target_doc = PdfDocument()
+            target_index = -1
+            created_new = True
+        else:
+            target_doc = self.document
+            target_index = self._doc_index
+            created_new = False
+            if not placeholder_open and confirm and not self._confirm_discard():
+                return False
         attempt_password = password
         while True:
             try:
-                self.document.open(path, attempt_password)
+                target_doc.open(path, attempt_password)
                 break
             except PdfPasswordRequired:
                 dlg = dialogs.PasswordDialog(self, os.path.basename(path))
                 if dlg.exec() != QDialog.Accepted:
+                    if created_new:
+                        target_doc.close()
                     return False
                 attempt_password = dlg.password()
             except PdfPasswordError:
                 dlg = dialogs.PasswordDialog(self, os.path.basename(path), wrong=True)
                 if dlg.exec() != QDialog.Accepted:
+                    if created_new:
+                        target_doc.close()
                     return False
                 attempt_password = dlg.password()
             except PdfError as exc:
+                if created_new:
+                    target_doc.close()
                 dialogs.error(self, "打开失败", str(exc))
                 return False
             except Exception as exc:  # noqa: BLE001
+                if created_new:
+                    target_doc.close()
                 dialogs.error(self, "打开失败", f"打开文件时发生意外错误：\n{exc}")
                 return False
 
         self._last_dir = os.path.dirname(os.path.abspath(path))
         self._settings.setValue("last_dir", self._last_dir)
+        if created_new:
+            self._save_tab_state()
+            self._documents.append(target_doc)
+            self._doc_states.append({})
+            self._doc_index = len(self._documents) - 1
+        elif target_index != self._doc_index:
+            self._doc_index = target_index
+        if hasattr(self, "_note_popup") and self._note_popup.isVisible():
+            self._note_popup.close_popup()
         self._reset_search()
         self._current_page = 0
         self._zoom = 1.0
         self._enter_document_view()
+        self._sync_tab_bar()
         self._add_recent(path)
         self._set_status(f"已打开：{os.path.basename(path)}（共 {self.document.page_count} 页）")
         return True
@@ -973,18 +1304,27 @@ class MainWindow(QMainWindow):
         self._set_status(f"已保存：{path}")
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        """退出前确认保存。"""
+        """退出前逐个确认所有未保存的文档标签。"""
         if self._reading_mode:
             # 先退出仅阅读模式（恢复窗口 / 界面框架 / 全屏），再走保存确认
             self.exit_reading_mode()
-        if not self._confirm_discard():
-            event.ignore()
-            return
+        for index, doc in enumerate(list(self._documents)):
+            if not doc.is_open or not doc.is_dirty:
+                continue
+            if index != self._doc_index:
+                self._switch_to_doc(index)
+            if not self._confirm_discard():
+                event.ignore()
+                return
         self._settings.setValue("recent_files", self._recent)
-        try:
-            self.document.close()
-        except Exception:  # noqa: BLE001
-            pass
+        for doc in list(self._documents):
+            try:
+                doc.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._documents = [PdfDocument()]
+        self._doc_states = [{}]
+        self._doc_index = 0
         event.accept()
 
     # ==================================================================
@@ -1003,24 +1343,24 @@ class MainWindow(QMainWindow):
         local_files = [
             u.toLocalFile() for u in urls if u.isLocalFile() and u.toLocalFile()
         ]
-        pdfs = [path for path in local_files if docx_convert.is_pdf_path(path)]
-        if pdfs:
-            event.acceptProposedAction()
-            self.open_path(pdfs[0])
-            return
-        docxs = [path for path in local_files if docx_convert.is_docx_path(path)]
-        if not docxs:
+        supported = [
+            path for path in local_files
+            if docx_convert.is_pdf_path(path) or docx_convert.is_docx_path(path)
+        ]
+        if not supported:
             dialogs.warn(self, "无法打开", "请拖入 PDF 或 DOCX 文件（.pdf / .docx）")
             return
         event.acceptProposedAction()
-        self.open_input_file(docxs[0])
+        self._open_input_many(supported)
 
-    def open_input_file(self, path: str, *, confirm: bool = True) -> bool:
+    def open_input_file(self, path: str, *, confirm: bool = True,
+                        new_tab: bool | None = None) -> bool:
         """按扩展名路由打开输入文件：DOCX 先转 PDF，其余按 PDF 打开。
 
         Args:
             path: 文件路径（.pdf / .docx，大小写不敏感）。
             confirm: 是否要先确认放弃当前未保存修改（由上层入口传 False 避免重复弹窗）。
+            new_tab: 是否在新标签页中打开（None 沿用替换当前标签的默认行为）。
 
         Returns:
             是否成功打开。
@@ -1028,10 +1368,11 @@ class MainWindow(QMainWindow):
         if not path:
             return False
         if docx_convert.is_docx_path(path):
-            return self.open_docx_as_pdf(path, confirm=confirm)
-        return self.open_path(path, confirm=confirm)
+            return self.open_docx_as_pdf(path, confirm=confirm, new_tab=new_tab)
+        return self.open_path(path, confirm=confirm, new_tab=new_tab)
 
-    def open_docx_as_pdf(self, path: str, *, confirm: bool = True) -> bool:
+    def open_docx_as_pdf(self, path: str, *, confirm: bool = True,
+                         new_tab: bool | None = None) -> bool:
         """把 DOCX 自动转换为 PDF 后打开（同步转换，带等待光标与状态栏反馈）。
 
         规则：
@@ -1073,7 +1414,7 @@ class MainWindow(QMainWindow):
             self._set_status(f"DOCX 转换失败：{name}")
             dialogs.error(self, "DOCX 转换失败", failure or f"无法转换 {name}，请确认文件未损坏。")
             return False
-        if not self.open_path(pdf_path, confirm=False):
+        if not self.open_path(pdf_path, confirm=False, new_tab=new_tab):
             self._set_status(f"已转换 {name} 为 PDF：{pdf_path}")
             return False
         self._set_status(
@@ -1290,7 +1631,8 @@ class MainWindow(QMainWindow):
             return 1.0
         available_w, available_h = self._reading_viewport_size()
         fit_w = max(120.0, available_w - 2 * MARGIN - 18.0) / max(1.0, width)
-        fit_h = max(120.0, available_h - 2 * MARGIN - 18.0) / max(1.0, height)
+        # 高度方向视口即窗口客户区，只留标准页边距（+2px 余量避免贴边），上下留白对称
+        fit_h = max(120.0, available_h - 2 * MARGIN - 2.0) / max(1.0, height)
         return max(ZOOM_MIN, min(ZOOM_MAX, min(fit_w, fit_h)))
 
     def fit_width(self) -> None:
@@ -1300,9 +1642,10 @@ class MainWindow(QMainWindow):
         if self._reading_mode:
             self._set_zoom(self._compute_reading_fit_width())
             self._reading_fit_mode = "width"
+            self._page_view.align_page(self._current_page)
         else:
             self._set_zoom(self._compute_fit_width())
-        self._page_view.goto_page(self._current_page)
+            self._page_view.goto_page(self._current_page)
         self._set_status("已适应宽度")
 
     def fit_page(self) -> None:
@@ -1312,7 +1655,7 @@ class MainWindow(QMainWindow):
         if self._reading_mode:
             self._set_zoom(self._compute_reading_fit_page())
             self._reading_fit_mode = "page"
-            self._page_view.goto_page(self._current_page)
+            self._page_view.align_page(self._current_page)
             self._set_status("已适应页面")
             return
         try:
@@ -1330,7 +1673,10 @@ class MainWindow(QMainWindow):
         if not self.document.is_open:
             return
         self._set_zoom(1.0)
-        self._page_view.goto_page(self._current_page)
+        if self._reading_mode:
+            self._page_view.align_page(self._current_page)
+        else:
+            self._page_view.goto_page(self._current_page)
         self._set_status("实际大小 100%")
 
     def toggle_thumbnails(self) -> None:
@@ -1408,6 +1754,8 @@ class MainWindow(QMainWindow):
         self._reading_mode = True
         self.act_reading.setChecked(True)
         # 隐藏常规界面框架，把整个窗口留给页面
+        if hasattr(self, "_note_popup") and self._note_popup.isVisible():
+            self._note_popup.close_popup()
         self._set_regular_chrome_visible(False)
         # 只读阅读工具 + 阅读配色 + 平滑滚动 / 拖动平移
         self._page_view.set_reading(True)
@@ -1416,7 +1764,8 @@ class MainWindow(QMainWindow):
         # 阅读模式默认适应宽度（全屏后的 resize 事件会按新窗口宽度再次自适应）
         self._reading_fit_mode = "width"
         self._set_zoom(self._compute_reading_fit_width(), keep_fit=True)
-        self._page_view.goto_page(self._current_page)
+        # 当前页对齐视口：整页能放下时垂直居中，否则页顶留白；全屏 / 自适应重算后保持
+        self._page_view.align_page(self._current_page)
         # 全屏沉浸（已全屏或窗口不可见时保持原状）
         self._reading_fs_applied = False
         if fullscreen and self.isVisible() and not self.isFullScreen():
@@ -1427,8 +1776,10 @@ class MainWindow(QMainWindow):
         self._reading_bar.set_theme(self._reading_theme)
         self._update_reading_bar()
         self._reading_progress.set_progress(0.0)
-        self._reading_bar.show()
-        self._reading_bar.raise_()
+        self._reading_scroll_last_dir = 0
+        self._reading_scroll_opposite = 0.0
+        self._reading_move_anchor = None
+        self._set_reading_bar_visible(True, animated=False)
         self._reading_progress.show()
         self._reading_progress.raise_()
         self._position_reading_chrome()
@@ -1461,7 +1812,13 @@ class MainWindow(QMainWindow):
             app.removeEventFilter(self)
         self._reading_hint.dismiss()
         self._reading_progress.hide()
+        self._reading_bar_anim.stop()
+        self._reading_bar_target_visible = False
+        self._reading_bar_slide = 0.0
         self._reading_bar.hide()
+        self._reading_scroll_last_dir = 0
+        self._reading_scroll_opposite = 0.0
+        self._reading_move_anchor = None
         self._page_view.set_cursor_hidden(False)
         self._page_view.set_reading(False)
         self._page_view.set_theme(None)
@@ -1498,6 +1855,7 @@ class MainWindow(QMainWindow):
         self.statusBar().setVisible(visible)
         self._right_panel.setVisible(visible)
         self._thumbnails.setVisible(visible and bool(self.act_toggle_thumbs.isChecked()))
+        self._update_tab_bar_visibility()
 
     def _update_reading_bar(self, *_args) -> None:
         """同步底部悬浮条的页码、缩放与文件名。"""
@@ -1528,23 +1886,98 @@ class MainWindow(QMainWindow):
         width = max(1, self.width())
         height = max(1, self.height())
         self._reading_progress.setGeometry(0, 0, width, READING_PROGRESS_HEIGHT)
-        self._reading_bar.adjustSize()
-        bar_w = self._reading_bar.width()
-        bar_h = self._reading_bar.height()
-        self._reading_bar.move(max(6, (width - bar_w) // 2), max(6, height - bar_h - READING_BAR_MARGIN))
+        self._position_reading_bar()
         self._reading_hint.adjustSize()
         hint_w = self._reading_hint.width()
         self._reading_hint.move(max(6, (width - hint_w) // 2), 28)
 
-    def _show_reading_bar(self) -> None:
-        """显示底部悬浮条并保持置顶。"""
-        if not self._reading_bar.isVisible():
-            self._position_reading_chrome()
-            self._reading_bar.show()
+    def _position_reading_bar(self) -> None:
+        """按当前滑出进度 ``_reading_bar_slide`` 摆放底部悬浮条（0=窗口底边外，1=底部居中显示）。"""
+        width = max(1, self.width())
+        height = max(1, self.height())
+        self._reading_bar.adjustSize()
+        bar_w = self._reading_bar.width()
+        bar_h = self._reading_bar.height()
+        x = max(6, (width - bar_w) // 2)
+        shown_y = max(6, height - bar_h - READING_BAR_MARGIN)
+        hidden_y = height + READING_BAR_SLIDE_OUT
+        if hidden_y <= shown_y:  # 窗口极矮时兜底：至少向下滑出一个像素
+            hidden_y = shown_y + 1
+        slide = max(0.0, min(1.0, float(self._reading_bar_slide)))
+        y = int(round(shown_y + (hidden_y - shown_y) * (1.0 - slide)))
+        self._reading_bar.move(x, y)
+
+    def _on_reading_bar_slide_changed(self, value) -> None:
+        """悬浮条滑出 / 滑回动画逐帧更新位置。"""
+        try:
+            self._reading_bar_slide = max(0.0, min(1.0, float(value)))
+        except (TypeError, ValueError):
+            return
+        self._position_reading_bar()
+
+    def _on_reading_bar_slide_finished(self) -> None:
+        """动画结束：滑出完毕隐藏控件，滑回到位保持置顶。"""
+        if not hasattr(self, "_reading_bar"):
+            return
+        if not self._reading_bar_target_visible:
+            self._reading_bar_slide = 0.0
+            self._reading_bar.hide()
+            return
+        self._reading_bar_slide = 1.0
+        self._position_reading_bar()
         self._reading_bar.raise_()
 
+    def _set_reading_bar_visible(self, visible: bool, animated: bool = True) -> None:
+        """控制悬浮条：``visible=True`` 滑入并置顶，``False`` 向下滑出后隐藏。"""
+        if not hasattr(self, "_reading_bar"):
+            return
+        visible = bool(visible)
+        self._reading_bar_target_visible = visible
+        if not visible:
+            # 悬浮条隐藏后重新建立唤醒基准：鼠标需明显移动超过阈值才再次升起
+            self._reading_move_anchor = None
+        anim = self._reading_bar_anim
+        anim.stop()
+        target = 1.0 if visible else 0.0
+        if visible:
+            if not self._reading_bar.isVisible():
+                self._position_reading_bar()
+                self._reading_bar.show()
+            self._reading_bar.raise_()
+        if not animated or not self.isVisible():
+            self._reading_bar_slide = target
+            self._position_reading_bar()
+            if visible:
+                self._reading_bar.show()
+                self._reading_bar.raise_()
+            else:
+                self._reading_bar.hide()
+            return
+        current = max(0.0, min(1.0, float(self._reading_bar_slide)))
+        if abs(current - target) < 1e-3:
+            if visible:
+                self._reading_bar.raise_()
+            else:
+                self._reading_bar.hide()
+            return
+        anim.setDuration(max(80, int(READING_BAR_ANIM_MS * min(1.0, abs(target - current) + 0.25))))
+        anim.setStartValue(current)
+        anim.setEndValue(target)
+        anim.start()
+
+    def _finish_reading_bar_animation(self) -> None:
+        """立即结束悬浮条动画并落到目标状态（供窗口关闭 / 测试稳定使用）。"""
+        if not hasattr(self, "_reading_bar"):
+            return
+        self._reading_bar_anim.stop()
+        self._on_reading_bar_slide_finished()
+
+    def _show_reading_bar(self, animated: bool = True) -> None:
+        """显示底部悬浮条（默认从下方滑入）并保持置顶。"""
+        self._set_reading_bar_visible(True, animated=animated)
+
     def _on_reading_activity(self) -> None:
-        """鼠标活动：显示悬浮条、恢复光标并重新计时自动隐藏。"""
+        """鼠标活动：滑出悬浮条、恢复光标并重新计时自动隐藏。"""
         if not self._reading_mode:
             return
         self._show_reading_bar()
@@ -1552,7 +1985,7 @@ class MainWindow(QMainWindow):
         self._reading_idle_timer.start(READING_IDLE_MS)
 
     def _on_reading_idle(self) -> None:
-        """鼠标静止超时：隐藏悬浮条与光标（查找框聚焦 / 悬停悬浮条 / 弹出菜单时保持显示）。"""
+        """鼠标静止超时：悬浮条向下滑出并隐藏光标（查找框聚焦 / 悬停悬浮条 / 弹出菜单时保持显示）。"""
         if not self._reading_mode:
             return
         if (
@@ -1562,9 +1995,37 @@ class MainWindow(QMainWindow):
         ):
             self._reading_idle_timer.start(READING_IDLE_MS)
             return
-        if self._reading_bar.isVisible():
-            self._reading_bar.hide()
+        if self._reading_bar_target_visible or self._reading_bar.isVisible():
+            self._set_reading_bar_visible(False, animated=True)
         self._page_view.set_cursor_hidden(True)
+
+    def _on_reading_scroll_intent(self, dx: float, dy: float) -> None:
+        """阅读模式滚动方向：向下阅读时悬浮条向下滑出隐退，向上返回时滑回。"""
+        if not self._reading_mode:
+            return
+        if abs(dy) < 0.25:
+            return
+        direction = 1 if dy > 0 else -1
+        if direction != self._reading_scroll_last_dir:
+            if self._reading_scroll_last_dir != 0:
+                self._reading_scroll_opposite += abs(float(dy))
+                if self._reading_scroll_opposite < READING_SCROLL_SWITCH_PX:
+                    return
+            self._reading_scroll_last_dir = direction
+            self._reading_scroll_opposite = 0.0
+        else:
+            self._reading_scroll_opposite = 0.0
+        if direction > 0:
+            # 往下阅读：悬浮条向下滑出，不挡视野（空闲计时继续，静止后光标也隐藏）
+            if self._reading_bar_target_visible or self._reading_bar.isVisible():
+                self._set_reading_bar_visible(False, animated=True)
+            if self._reading_idle_timer.isActive():
+                self._reading_idle_timer.start(READING_IDLE_MS)
+        else:
+            # 往上返回：悬浮条向上滑回，恢复光标并刷新空闲计时
+            self._show_reading_bar()
+            self._page_view.set_cursor_hidden(False)
+            self._reading_idle_timer.start(READING_IDLE_MS)
 
     def _on_reading_theme_changed(self, key: str) -> None:
         """悬浮条切换页面配色：应用并记住（下次进入阅读模式沿用）。"""
@@ -1694,15 +2155,46 @@ class MainWindow(QMainWindow):
         event_type = event.type()
         if event_type == QEvent.KeyPress:
             return True if self._handle_reading_key(event, watched) else False
-        if event_type in (QEvent.MouseMove, QEvent.MouseButtonPress):
+        if event_type == QEvent.MouseMove:
+            self._on_reading_mouse_move(event)
+            return False
+        if event_type == QEvent.MouseButtonPress:
             self._on_reading_activity()
             return False
         return super().eventFilter(watched, event)
+
+    def _on_reading_mouse_move(self, event) -> None:
+        """阅读模式鼠标移动：悬浮条已显示时刷新活动；隐藏时需明显移动超过阈值才唤醒。
+
+        v2.0.2：避免鼠标轻微游动（抖动 / 小幅挪动）就让悬浮条反复升起；从悬浮条隐藏时的
+        基准位置起移动超过 ``READING_WAKE_DISTANCE_PX`` 才重新升起并恢复光标。
+        """
+        if not self._reading_mode:
+            return
+        if self._reading_bar_target_visible:
+            self._on_reading_activity()
+            return
+        try:
+            pos = event.globalPosition()
+        except AttributeError:
+            pos = QPointF(event.pos())
+        anchor = self._reading_move_anchor
+        if anchor is None:
+            self._reading_move_anchor = pos
+            return
+        dx = pos.x() - anchor.x()
+        dy = pos.y() - anchor.y()
+        if dx * dx + dy * dy < READING_WAKE_DISTANCE_PX * READING_WAKE_DISTANCE_PX:
+            return
+        self._reading_move_anchor = pos
+        self._on_reading_activity()
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         """窗口尺寸变化：重新居中阅读浮层；阅读模式下按自适应模式重新适配页面。"""
         super().resizeEvent(event)
         self._position_reading_chrome()
+        if hasattr(self, "_note_popup") and self._note_popup.isVisible():
+            self._reposition_note_popup()
         if self._reading_mode and self._reading_fit_mode and self.document.is_open:
             QTimer.singleShot(0, self._refit_reading_after_resize)
 
@@ -1751,8 +2243,11 @@ class MainWindow(QMainWindow):
         shape_kind = "rect"
         if canvas_tool == "shape":
             shape_kind = str(self._tools.settings("shape").get("kind", "rect"))
+        smart_mode = "auto"
+        if canvas_tool == "smart_pen":
+            smart_mode = str(self._tools.settings("smart_pen").get("mode", "auto"))
         if self.document.is_open:
-            self._page_view.set_tool(canvas_tool, shape_kind)
+            self._page_view.set_tool(canvas_tool, shape_kind, smart_mode)
         action = self._tool_actions.get(canvas_tool)
         if action is not None and not action.isChecked():
             action.setChecked(True)
@@ -1771,6 +2266,7 @@ class MainWindow(QMainWindow):
             "highlight": "高亮工具 —— 拖动选择文字区域",
             "ink": "画笔工具 —— 按住鼠标拖动绘制",
             "shape": "形状工具 —— 拖动绘制矩形/椭圆/直线/箭头",
+            "smart_pen": "智能笔（文具）—— 随手画，自动修正为标准直线 / 圆 / 矩形 / 箭头",
             "image": "图片工具 —— 点击按原尺寸放置，或拖拽指定区域",
             "note": "便签工具 —— 在页面上点击放置便签",
             "edit_text": "编辑文字 —— 点击页面上的文字行修改原内容",
@@ -1781,9 +2277,14 @@ class MainWindow(QMainWindow):
         return titles.get(tool, tool)
 
     def _on_tool_settings_changed(self) -> None:
-        """工具选项变化 → 同步形状类型到画布预览。"""
+        """工具选项变化 → 同步形状类型 / 智能笔模式到画布预览。"""
         if self._tool == "shape" and self.document.is_open:
             self._page_view.set_tool("shape", str(self._tools.settings("shape").get("kind", "rect")))
+        elif self._tool == "smart_pen" and self.document.is_open:
+            self._page_view.set_tool(
+                "smart_pen", "rect",
+                str(self._tools.settings("smart_pen").get("mode", "auto")),
+            )
 
     def _on_image_chosen(self, path: str) -> None:
         """用户在选项面板选好了图片 → 自动切到图片工具。"""
@@ -1833,23 +2334,10 @@ class MainWindow(QMainWindow):
         top = min(max(0.0, top), max(0.0, height - box_height))
         return pymupdf.Rect(left, top, left + box_width, top + box_height)
 
-    def _on_text_requested(self, page_index: int, rect: tuple[float, float, float, float]) -> None:
-        """文字工具：弹出输入框并写入页面。"""
-        if not self.document.is_open:
-            return
+    def _insert_text_box(self, page_index: int, box: pymupdf.Rect, text: str,
+                         status: str | None = None) -> bool:
+        """把文字写入指定文本框位置（写入页面内容流 + 对象标记，一步撤销）。"""
         settings = self._tools.settings("text")
-        dialog = dialogs.TextInputDialog(
-            self, "添加文字",
-            "请输入要插入的文字（支持多行与中文）：",
-            placeholder="例如：此处为企业补充说明文字",
-        )
-        if dialog.exec() != QDialog.Accepted:
-            return
-        text = dialog.text()
-        if not text.strip():
-            dialogs.warn(self, "提示", "文字内容为空，未插入")
-            return
-        box = self._clamp_rect(page_index, rect)
 
         def do(page: pymupdf.Page) -> bool:
             # 页面坐标（显示）→ 未旋转页面坐标：PyMuPDF 的写入接口使用后者
@@ -1879,8 +2367,84 @@ class MainWindow(QMainWindow):
             return True
 
         if self._apply("添加文字", page_index, do):
-            self._set_status(
+            if self._tool == "text":
+                # 文字工具通常只用一次：插入成功后自动切回“选择”，方便直接拖动 / 调整
+                self._set_tool("select")
+            self._set_status(status or (
                 f"已在第 {page_index + 1} 页添加文字（Ctrl+Z 可撤销；可用“选择”工具拖动 / 框选 / 删除）"
+            ))
+            self._after_document_changed()
+            return True
+        return False
+
+    def _on_text_requested(self, page_index: int, rect: tuple[float, float, float, float]) -> None:
+        """文字工具：弹出输入框并写入页面。"""
+        if not self.document.is_open:
+            return
+        dialog = dialogs.TextInputDialog(
+            self, "添加文字",
+            "请输入要插入的文字（支持多行与中文）：",
+            placeholder="例如：此处为企业补充说明文字",
+        )
+        if dialog.exec() != QDialog.Accepted:
+            return
+        text = dialog.text()
+        if not text.strip():
+            dialogs.warn(self, "提示", "文字内容为空，未插入")
+            return
+        box = self._clamp_rect(page_index, rect)
+        self._insert_text_box(page_index, box, text)
+
+    def _on_blank_double_clicked(self, page_index: int, point: tuple[float, float]) -> None:
+        """选择工具双击空白处：弹出输入框，在双击位置添加文字（一步撤销）。"""
+        if not self.document.is_open:
+            return
+        try:
+            if page_index < 0 or page_index >= self.document.page_count:
+                return
+        except Exception:  # noqa: BLE001
+            return
+        dialog = dialogs.TextInputDialog(
+            self, "添加文字",
+            "在双击位置添加文字（支持多行与中文）：",
+            placeholder="例如：此处补充说明文字",
+        )
+        if dialog.exec() != QDialog.Accepted:
+            return
+        text = dialog.text()
+        if not text.strip():
+            dialogs.warn(self, "提示", "文字内容为空，未插入")
+            return
+        x, y = float(point[0]), float(point[1])
+        box = self._clamp_rect(page_index, (x, y, x + 180.0, y + 60.0))
+        self._insert_text_box(
+            page_index, box, text,
+            status=f"已在第 {page_index + 1} 页双击处添加文字（Ctrl+Z 可撤销）",
+        )
+
+    def _on_smart_shape_requested(self, page_index: int, kind: str,
+                                  start: tuple[float, float],
+                                  end: tuple[float, float]) -> None:
+        """智能笔：按识别结果绘制标准直线 / 圆 / 矩形 / 箭头。"""
+        if not self.document.is_open:
+            return
+        settings = self._tools.settings("smart_pen")
+        fill_hex = settings.get("fill")
+
+        def do(page: pymupdf.Page) -> bool:
+            return annotations.add_shape(
+                page, kind,
+                overlays.to_base_point(page, start), overlays.to_base_point(page, end),
+                stroke=hex_to_rgb(str(settings.get("stroke", "#1F6FEB"))),
+                width=float(settings.get("width", 2.0)),
+                fill=hex_to_rgb(str(fill_hex)) if fill_hex else None,
+                opacity=float(settings.get("opacity", 1.0)),
+            )
+
+        labels = {"line": "直线", "arrow": "箭头", "ellipse": "圆", "rect": "矩形"}
+        if self._apply("智能笔绘制", page_index, do):
+            self._set_status(
+                f"智能笔已绘制标准{labels.get(kind, '图形')}（可用“选择”工具拖动 / 删除）"
             )
             self._after_document_changed()
 
@@ -1997,6 +2561,8 @@ class MainWindow(QMainWindow):
             return True
 
         if self._apply("插入图片", page_index, do):
+            # 图片工具通常只用一次：插入成功后自动切回“选择”，方便直接调整图片位置 / 大小
+            self._set_tool("select")
             self._set_status(
                 f"已插入图片：{os.path.basename(path)}（Ctrl+Z 可撤销；可用“选择”工具拖动 / 删除）"
             )
@@ -2024,6 +2590,8 @@ class MainWindow(QMainWindow):
             )
 
         if self._apply("添加便签", page_index, do):
+            # 便签工具通常只用一次：添加成功后自动切回“选择”，方便查看 / 移动便签
+            self._set_tool("select")
             self._set_status("已添加便签批注（可用“选择”工具拖动 / 删除）")
             self._after_document_changed()
 
@@ -2034,7 +2602,8 @@ class MainWindow(QMainWindow):
         try:
             page = self.document.page(page_index)
             # 点击位置（显示坐标）→ 未旋转页面坐标：文字行命中在后者里计算
-            line = text_edit.line_at(page, overlays.to_base_point(page, point), page_index)
+            # 按自然段命中（同一段的多行作为整体编辑）
+            line = text_edit.paragraph_at(page, overlays.to_base_point(page, point), page_index)
         except Exception as exc:  # noqa: BLE001
             dialogs.error(self, "编辑文字失败", f"读取页面文字时出错：\n{exc}")
             return
@@ -2060,7 +2629,9 @@ class MainWindow(QMainWindow):
             return
 
         def do(page: pymupdf.Page) -> bool:
-            current = text_edit.line_at(page, overlays.to_base_point(page, point), page_index)
+            current = text_edit.paragraph_at(page, overlays.to_base_point(page, point), page_index)
+            if current is None:
+                current = text_edit.line_at(page, overlays.to_base_point(page, point), page_index)
             if current is None:
                 raise PdfError("目标文字已不存在（文档可能已变化），请重新点击要修改的文字")
             return text_edit.replace_text_line(
@@ -2072,6 +2643,8 @@ class MainWindow(QMainWindow):
             )
 
         if self._apply("编辑文字", page_index, do):
+            # 改文字通常只改一次：替换成功后自动切回“选择”，避免继续点击误改其它文字
+            self._set_tool("select")
             if new_text.strip():
                 self._set_status(f"已修改第 {page_index + 1} 页原有文字（Ctrl+Z 可撤销）")
             else:
@@ -3235,6 +3808,87 @@ class MainWindow(QMainWindow):
     # ==================================================================
     # 批注面板
     # ==================================================================
+    def _reposition_note_popup(self) -> None:
+        """把便签小窗定位到中央视图右侧。"""
+        if not hasattr(self, "_note_popup") or not hasattr(self, "_center_wrap"):
+            return
+        self._note_popup.adjustSize()
+        width = max(1, self._center_wrap.width())
+        top = self._tab_bar.height() if (hasattr(self, "_tab_bar") and self._tab_bar.isVisible()) else 0
+        x = max(8, width - self._note_popup.width() - 18)
+        y = max(8, top + 14)
+        self._note_popup.move(x, y)
+
+    def _on_note_clicked(self, page_index: int, obj) -> None:
+        """选择工具点击便签图标：在右侧弹出便签小窗（内容 + 回复）。"""
+        if not self.document.is_open or obj is None:
+            return
+        try:
+            items = annotations.list_annotations(self.document.doc)
+        except Exception:  # noqa: BLE001
+            items = []
+        xref = int(getattr(obj, "xref", 0) or 0)
+        info = next(
+            (i for i in items
+             if i.page_index == page_index and i.xref == xref and not i.is_reply),
+            None,
+        )
+        if info is None:
+            return
+        replies = annotations.note_thread(self.document.doc, page_index, info.xref)
+        self._note_popup.show_note(info, replies)
+        self._reposition_note_popup()
+        self._note_popup.show()
+        self._note_popup.raise_()
+
+    def _refresh_note_popup(self) -> None:
+        """文档变化后刷新打开中的便签小窗（便签被删则关闭）。"""
+        if not hasattr(self, "_note_popup") or not self._note_popup.isVisible():
+            return
+        info = self._note_popup.current_info()
+        if info is None or not self.document.is_open:
+            self._note_popup.close_popup()
+            return
+        try:
+            items = annotations.list_annotations(self.document.doc)
+        except Exception:  # noqa: BLE001
+            items = []
+        fresh = next(
+            (i for i in items
+             if i.page_index == info.page_index and i.xref == info.xref and not i.is_reply),
+            None,
+        )
+        if fresh is None:
+            self._note_popup.close_popup()
+            return
+        replies = annotations.note_thread(self.document.doc, fresh.page_index, fresh.xref)
+        self._note_popup.show_note(fresh, replies)
+        self._reposition_note_popup()
+
+    def _on_note_reply_submitted(self, page_index: int, note_xref: int, text: str) -> None:
+        """便签小窗提交回复：写入 /IRT 回复批注（可撤销）。"""
+        if not self.document.is_open or not str(text or "").strip():
+            return
+        try:
+            with self.document.edit() as doc:
+                if page_index < 0 or page_index >= doc.page_count:
+                    raise PdfError("便签所在页面不存在")
+                ok = annotations.add_note_reply(doc[page_index], note_xref, text)
+                if not ok:
+                    raise PdfError("便签不存在或无法回复，请重新点击便签")
+        except PdfError as exc:
+            dialogs.warn(self, "回复便签", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            dialogs.error(self, "回复便签失败", f"回复便签时发生错误：\n{exc}")
+            return
+        self._set_status("已回复便签（Ctrl+Z 可撤销）")
+        self._after_document_changed()
+
+    def _on_note_delete_requested(self, page_index: int, xref: int, uid: str = "") -> None:
+        """便签小窗的删除按钮：删除便签及其全部回复。"""
+        self._on_annotation_delete(page_index, xref, uid)
+
     def _on_annotation_jump(self, page_index: int, _rect) -> None:
         """点击批注 → 跳到对应页。"""
         if not self.document.is_open:
@@ -3268,7 +3922,7 @@ class MainWindow(QMainWindow):
             dialogs.warn(self, "提示", "请先打开一个 PDF 文件")
             return
         if self._reading_mode:
-            self._show_reading_bar()
+            self._show_reading_bar(animated=False)
             self._reading_bar.focus_search()
             self._reading_idle_timer.start(READING_IDLE_MS)
             return

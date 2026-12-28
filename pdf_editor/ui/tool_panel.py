@@ -41,6 +41,7 @@ TOOL_TITLES = {
     "highlight": "高亮工具",
     "ink": "画笔工具",
     "shape": "形状工具",
+    "smart_pen": "智能笔（文具）",
     "image": "图片 / 签名",
     "note": "便签工具",
     "edit_text": "编辑文字（改字）",
@@ -61,6 +62,14 @@ POSITION_OPTIONS = [
 SCOPE_OPTIONS = [("全部页", "all"), ("当前页", "current"), ("指定范围", "range")]
 
 SHAPE_OPTIONS = [("矩形", "rect"), ("椭圆", "ellipse"), ("直线", "line"), ("箭头", "arrow")]
+
+SMART_PEN_OPTIONS = [
+    ("自动识别（直线 / 圆 / 矩形）", "auto"),
+    ("标准直线（吸附 0°/45°/90°）", "line"),
+    ("标准圆", "circle"),
+    ("标准矩形 / 正方形", "rect"),
+    ("标准箭头", "arrow"),
+]
 
 ALIGN_OPTIONS = [("左对齐", "left"), ("居中", "center"), ("右对齐", "right")]
 
@@ -170,6 +179,7 @@ class ToolOptionsPanel(QWidget):
         self._build_highlight_page()
         self._build_ink_page()
         self._build_shape_page()
+        self._build_smart_pen_page()
         self._build_image_page()
         self._build_note_page()
         self._build_edit_text_page()
@@ -412,6 +422,59 @@ class ToolOptionsPanel(QWidget):
     def _on_shape_fill_toggle(self, checked: bool) -> None:
         """填充开关。"""
         self._shape_fill.setEnabled(checked)
+        self.settingsChanged.emit()
+
+    def _build_smart_pen_page(self) -> None:
+        """智能笔（文具）工具选项：自动识别 / 标准直线 / 圆 / 矩形 / 箭头。"""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        self._smart_mode = QComboBox()
+        for label, value in SMART_PEN_OPTIONS:
+            self._smart_mode.addItem(label, value)
+        self._smart_mode.currentIndexChanged.connect(lambda _index: self.settingsChanged.emit())
+
+        self._smart_stroke = ColorButton("#1F6FEB", title="选择智能笔颜色")
+        self._smart_width = QSlider(Qt.Horizontal)
+        self._smart_width.setRange(1, 20)
+        self._smart_width.setValue(2)
+        self._smart_value = QLabel("2 pt")
+        self._smart_value.setFixedWidth(44)
+        self._smart_width.valueChanged.connect(self._on_smart_width)
+        holder = QWidget()
+        width_layout = QHBoxLayout(holder)
+        width_layout.setContentsMargins(0, 0, 0, 0)
+        width_layout.addWidget(self._smart_width, 1)
+        width_layout.addWidget(self._smart_value)
+
+        self._smart_fill_enabled = QCheckBox("启用填充")
+        self._smart_fill = ColorButton("#BFE0FF", title="选择填充颜色")
+        self._smart_fill.setEnabled(False)
+        self._smart_fill_enabled.toggled.connect(self._on_smart_fill_toggle)
+        self._smart_stroke.colorChanged.connect(lambda _color: self.settingsChanged.emit())
+        self._smart_fill.colorChanged.connect(lambda _color: self.settingsChanged.emit())
+
+        layout.addWidget(_row("模式", self._smart_mode))
+        layout.addWidget(_row("颜色", self._smart_stroke))
+        layout.addWidget(_row("线宽", holder))
+        layout.addWidget(_row("填充", self._smart_fill))
+        layout.addWidget(self._smart_fill_enabled)
+        layout.addWidget(_hint("智能笔（文具）：按住拖动随手画，松手后自动修正为标准图案。"))
+        layout.addWidget(_hint("自动识别会把手绘轨迹判断为直线 / 圆 / 矩形；也可在“模式”中直接指定要画的标准图形。"))
+        layout.addWidget(_hint("直线与箭头会吸附到最近的 0°/45°/90°/135° 方向；圆与矩形保持标准宽高比（正圆 / 正方形）。"))
+        layout.addStretch(1)
+        self._add_page("smart_pen", page)
+
+    def _on_smart_width(self, value: int) -> None:
+        """更新智能笔线宽显示。"""
+        self._smart_value.setText(f"{value} pt")
+        self.settingsChanged.emit()
+
+    def _on_smart_fill_toggle(self, checked: bool) -> None:
+        """智能笔填充开关。"""
+        self._smart_fill.setEnabled(checked)
         self.settingsChanged.emit()
 
     def _build_image_page(self) -> None:
@@ -797,6 +860,15 @@ class ToolOptionsPanel(QWidget):
             }
         if key == "image":
             return {"path": self._image_path}
+        if key == "smart_pen":
+            fill = self._smart_fill.color_hex() if self._smart_fill_enabled.isChecked() else None
+            return {
+                "mode": str(self._smart_mode.currentData()),
+                "stroke": self._smart_stroke.color_hex(),
+                "width": float(self._smart_width.value()),
+                "fill": fill,
+                "opacity": 1.0,
+            }
         if key == "note":
             return {"text": self._note_text.toPlainText().strip(), "color": self._note_color.color_hex()}
         return {}

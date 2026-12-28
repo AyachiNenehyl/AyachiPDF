@@ -1772,13 +1772,13 @@ class TestVisualAndDocs:
         import pdf_editor
         from PySide6.QtWidgets import QLabel
 
-        assert pdf_editor.APP_VERSION == "1.6.1"
+        assert pdf_editor.APP_VERSION == "2.0.2"
         assert pdf_editor.APP_NAME == "AyachiPDF编辑器"
         assert pdf_editor.APP_BRAND_LINE == "本软件由AyachiNenehyl制作"
 
         with open(os.path.join(PROJECT_ROOT, "README.md"), encoding="utf-8") as handle:
             readme = handle.read()
-        assert "1.6.1" in readme, "README 应说明 1.6.1 新功能"
+        assert "2.0.2" in readme and "2.0.0" in readme, "README 应说明 2.0.2 修复与 2.0.0 新功能"
         assert "AyachiNenehyl" in readme, "README 不应丢失作者署名"
         for keyword in ("框选", "拖动", "Delete", "方向键", "Esc", "AYAPDF-OBJ"):
             assert keyword in readme, f"README 缺少“{keyword}”相关说明"

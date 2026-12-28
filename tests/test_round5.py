@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 
@@ -681,6 +682,124 @@ class TestOriginalObjectsCore:
             assert len(again) == 1 and _rect_close(again[0].rect, expected_rect, 0.6)
             assert overlays.list_source_objects(doc.doc, 0) and _nonwhite_in_rect(
                 doc.doc[0], old_rect) == 0
+        finally:
+            doc.close()
+
+    def test_move_original_text_stays_visible_above_full_page_background(self):
+        """白底页面（如 DOCX 转 PDF）：拖动原有文字后应显示在原页面背景之上，不能“消失”。
+
+        回归：插入文字产生的 ``q`` / ``Q`` 包装流曾被误当成主内容流合并，合并结果留在
+        页面内容流最前面，被整页白色背景盖住——文字提取 / 编辑仍正常但渲染不可见。
+        """
+        doc = pymupdf.open()
+        try:
+            page = doc.new_page(width=595, height=842)
+            page.draw_rect(page.rect, color=None, fill=(1, 1, 1))  # 整页白底（先绘制）
+            page.insert_text((60, 200), "白底文字样本", fontname="china-s", fontsize=22,
+                             color=(0, 0, 0))
+            src = [o for o in overlays.list_selectable_objects(doc, 0)
+                   if o.source == overlays.SOURCE_TEXT][0]
+            old_rect = pymupdf.Rect(src.rect)
+            assert _nonwhite_in_rect(page, old_rect) > 100
+
+            mapping = overlays.adopt_source_objects(doc, [src])
+            adopted = mapping[src.key]
+            dx, dy = 40.0, 60.0
+            new_rect = _shift_rect(old_rect, dx, dy)
+            assert overlays.move_objects(doc, [adopted], dx, dy) == 1
+            page = doc[0]
+            assert _nonwhite_in_rect(page, old_rect) == 0, "原位置文字应消失"
+            assert _nonwhite_in_rect(page, new_rect) > 100, "新位置文字必须可见（不能被白底盖住）"
+            matches = page.search_for("白底文字样本")
+            assert len(matches) == 1
+            assert pymupdf.Rect(new_rect).contains(pymupdf.Point(_rect_center(matches[0])))
+            # 带标记的 overlay 内容流必须排在整页白底流之后（绘制在顶层）
+            contents = [int(x) for x in page.get_contents()]
+            marker_xref = int(adopted.xref)
+            bg_xrefs = [x for x in contents if x != marker_xref]
+            assert marker_xref in contents and bg_xrefs
+            assert contents.index(marker_xref) > max(contents.index(x) for x in bg_xrefs)
+        finally:
+            doc.close()
+
+    def test_original_text_drag_keeps_original_glyph_weight(self):
+        """拖动原有文字不得换用更粗字体（如等线被替换为微软雅黑粗体）。
+
+        回归（DOCX 转 PDF 常见结构）：同一字体族在页面上同时存在 Type0/Identity-H 与
+        TrueType/WinAnsi 两个同名资源时，旧匹配逻辑因“同名资源不唯一”放弃无损重放，
+        退回嵌入微软雅黑，拖动后文字明显变粗；提取文本推断的空格 / 行框边缘蹭到的
+        相邻单元格字符也会让重放匹配失败。修复后重放应成功，原位转换与拖动后字形
+        像素与原文逐像素一致。
+        """
+        font_path = resolve_font_file("Dengb.ttf") or resolve_font_file("Deng.ttf")
+        if not font_path:
+            pytest.skip("缺少系统等线字体，无法验证原字体保真")
+        raw = pymupdf.open()
+        try:
+            page = raw.new_page(width=595, height=842)
+            page.draw_rect(page.rect, color=None, fill=(1, 1, 1))
+            page.insert_font(fontname="F1", fontfile=font_path)
+            page.insert_text((60, 120), "等线文字 拖动不变粗", fontname="F1",
+                             fontsize=24, color=(0, 0, 0))
+            page.insert_text((540, 120), "尾", fontname="F1", fontsize=24, color=(0, 0, 0))
+            page.insert_text((60, 300), "X", fontname="helv", fontsize=12)
+            fonts = page.get_fonts(full=True)
+            f1 = [e for e in fonts if e[4] == "F1"][0]
+            f2 = [e for e in fonts if e[4] == "helv"][0]
+            basefont = raw.xref_get_key(f1[0], "BaseFont")[1]
+            raw.xref_set_key(
+                f2[0], "BaseFont", "/" + basefont.lstrip("/").replace(" ", "#20")
+            )
+            data = raw.tobytes()
+        finally:
+            raw.close()
+
+        doc = pymupdf.open(stream=data, filetype="pdf")
+        try:
+            page = doc[0]
+            fonts = page.get_fonts(full=True)
+            names = [e[3].split("+")[-1].lower() for e in fonts]
+            assert names.count(names[0]) == 2, "应存在两个同名字体资源"
+
+            line = [l for l in text_edit.extract_text_lines(page, 0)
+                    if "等线文字" in l.text][0]
+            # 1) 同名多资源仍走原字形无损重放
+            assert text_edit.replay_text_lines(page, [line])[0] is not None
+            # 2) 提取文本推断的空格与实际字形不一致时仍可重放
+            spaced = dataclasses.replace(line, text=" 等 线 文 字 拖动 不变粗 ")
+            assert text_edit.replay_text_lines(page, [spaced])[0] is not None
+            # 3) 行框边缘贴到同一基线的相邻字符时只重放本行字符，丢弃尾随的“尾”
+            widened = dataclasses.replace(
+                line, bbox=(line.bbox[0], line.bbox[1], 540.2, line.bbox[3])
+            )
+            stroke = text_edit.replay_text_lines(page, [widened])[0]
+            assert stroke is not None
+            assert b" 540.0000 " not in stroke.data
+
+            # 4) 原位转换逐像素不变（换字体 / 变粗都会产生像素差）
+            old_rect = pymupdf.Rect(line.bbox)
+            before = page.get_pixmap(clip=old_rect, matrix=pymupdf.Matrix(2, 2), alpha=False)
+            src = [o for o in overlays.list_selectable_objects(doc, 0)
+                   if o.source == overlays.SOURCE_TEXT and "等线文字" in (o.text or "")][0]
+            mapping = overlays.adopt_source_objects(doc, [src])
+            adopted = mapping[src.key]
+            page = doc[0]
+            in_place = page.get_pixmap(clip=old_rect, matrix=pymupdf.Matrix(2, 2), alpha=False)
+            assert in_place.samples == before.samples, (
+                "原位转换后字形像素应完全一致（不得换字体变粗）"
+            )
+
+            # 5) 拖动到空白区域：原位置清空，新位置与原位置逐像素一致
+            assert overlays.move_objects(doc, [adopted], 240.0, 0.0) == 1
+            page = doc[0]
+            new_rect = pymupdf.Rect(
+                old_rect.x0 + 240, old_rect.y0, old_rect.x1 + 240, old_rect.y1
+            )
+            assert _nonwhite_in_rect(page, old_rect) == 0, "原位置文字应被清空"
+            assert _nonwhite_in_rect(page, new_rect) > 100, "新位置应出现文字"
+            moved = page.get_pixmap(clip=new_rect, matrix=pymupdf.Matrix(2, 2), alpha=False)
+            assert moved.samples == before.samples, "拖动后文字应保持原字形 / 原字重"
+            assert len(page.search_for("等线文字")) == 1
         finally:
             doc.close()
 

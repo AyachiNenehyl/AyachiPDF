@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Sequence
 
@@ -55,6 +56,29 @@ class TextLineInfo:
     color: str                             # 原颜色（#rrggbb）
     flags: int = 0                         # PyMuPDF span flags
     chars: list[tuple[float, float, float, float]] = field(default_factory=list)
+
+
+@dataclass
+class TextParagraphInfo:
+    """一个自然段（由一个或多个文字行组成）的完整信息。
+
+    字段与 :class:`TextLineInfo` 保持同名同义（取段落第一行的值），因此可以直接交给
+    :func:`replace_text_line` 等按行编辑的函数做整段替换；``lines`` 保存段内各行
+    （用于逐行无损重放 / 精确 redaction）。
+    """
+
+    page_index: int
+    block_no: int
+    line_no: int
+    text: str                              # 段落文本（各行用 \n 连接）
+    bbox: tuple[float, float, float, float]
+    origin: tuple[float, float]            # 第一行基线起点（PDF pt）
+    font: str
+    size: float
+    color: str
+    flags: int = 0
+    chars: list[tuple[float, float, float, float]] = field(default_factory=list)
+    lines: list[TextLineInfo] = field(default_factory=list)
 
 
 # ----------------------------------------------------------------------
@@ -213,6 +237,202 @@ def find_line(
 
 
 # ----------------------------------------------------------------------
+# 自然段合并（多行文字视为一个段落对象）
+# ----------------------------------------------------------------------
+# 行首编号 / 条目符号：下一行以这些开头时不并入上一行所在段落
+_LIST_START_RE = re.compile(
+    r"^\s*(?:\d+\s*[.、．)）]|[（(]\s*\d+\s*[)）]|[一二三四五六七八九十]+\s*[、.．]"
+    r"|\[\d+\]|[①-⑳]|[a-zA-Z]\s*[.)）])\s*"
+)
+# 中文序号小标题（如“三、作业提交时间”）：本身独立成段，不与下一行合并
+_HEADING_START_RE = re.compile(r"^\s*[一二三四五六七八九十]+\s*、")
+# 仅含编号标记的行（如 “1. ”“2、”“（3）”）：与右侧同一基线的正文行属于同一段
+_MARKER_ONLY_RE = re.compile(r"^\s*(?:\d+|[一二三四五六七八九十]+)\s*[.、．)）]\s*$|^\s*[（(]\s*\d+\s*[)）]\s*$")
+
+
+def _norm_font_key(name: object) -> str:
+    """字体名归一化（去子集前缀、只保留字母数字小写），用于判断两行是否同一字体。"""
+    text = str(name or "").strip()
+    if len(text) > 7 and text[6] == "+":
+        text = text[7:]
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
+def _can_merge_lines(prev: TextLineInfo, nxt: TextLineInfo) -> bool:
+    """判断同一 block 内相邻两行是否应合并为同一个自然段。"""
+    if prev is None or nxt is None:
+        return False
+    if prev.block_no != nxt.block_no:
+        return False
+    if not str(prev.text or "").strip() or not str(nxt.text or "").strip():
+        return False
+    size = max(float(prev.size or 0.0), float(nxt.size or 0.0), 1.0)
+    if abs(float(prev.size or 0.0) - float(nxt.size or 0.0)) > max(0.8, 0.12 * size):
+        return False
+    # 注：不要求字体名 / 粗体完全一致——不少文档的段落首行（含编号 / 强调）用粗体、
+    # 续行为常规体；是否同段由字号、行距与对齐几何关系判断
+    if _HEADING_START_RE.match(str(prev.text or "")):
+        return False
+    px0, py0, px1, py1 = (float(v) for v in prev.bbox[:4])
+    nx0, ny0, nx1, ny1 = (float(v) for v in nxt.bbox[:4])
+    # 下一行必须在下方（排除同一基线的并排分栏）
+    try:
+        baseline_delta = float(nxt.origin[1]) - float(prev.origin[1])
+    except Exception:  # noqa: BLE001
+        baseline_delta = ny0 - py0
+    if _MARKER_ONLY_RE.match(str(prev.text or "")):
+        # 独立的编号标记（如 “1. ”）与同一基线的正文行合并为一段
+        if abs(baseline_delta) <= size * 0.4 and -size * 0.5 <= (nx0 - px1) <= size * 3.0:
+            return True
+        return False
+    if baseline_delta < size * 0.7:
+        return False
+    gap = ny0 - py1
+    if gap > max(size * 1.15, 10.5) or gap < -size * 0.6:
+        return False
+    # 下一行左边界明显右移 → 新段落的首行缩进；明显左移 → 另一栏 / 另一段
+    if nx0 > px0 + max(0.6 * size, 3.0):
+        return False
+    if nx0 < px0 - size * 1.5:
+        return False
+    # 下一行以编号 / 条目符号开头 → 新段落
+    if _LIST_START_RE.match(str(nxt.text or "")):
+        return False
+    # 上一行明显比下一行短（没排到右侧）→ 上一段已结束；上一行排满 / 接近右侧 → 续行
+    if px1 < nx1 - max(2.5 * size, 12.0):
+        return False
+    return True
+
+
+def paragraphs_from_lines(lines: Sequence[TextLineInfo]) -> list[TextParagraphInfo]:
+    """把已提取的文字行按自然段合并规则归并成段落列表。"""
+    paragraphs: list[TextParagraphInfo] = []
+    group: list[TextLineInfo] = []
+
+    def flush() -> None:
+        if not group:
+            return
+        first = group[0]
+        text_parts = [str(group[0].text or "")]
+        for index in range(1, len(group)):
+            item, prev_item = group[index], group[index - 1]
+            try:
+                same_line = abs(float(item.origin[1]) - float(prev_item.origin[1])) < 0.5 * max(1.0, float(item.size or 0.0))
+            except Exception:  # noqa: BLE001
+                same_line = False
+            text_parts.append((("" if same_line else "\n")) + str(item.text or ""))
+        text = "".join(text_parts)
+        bbox = (
+            min(float(item.bbox[0]) for item in group),
+            min(float(item.bbox[1]) for item in group),
+            max(float(item.bbox[2]) for item in group),
+            max(float(item.bbox[3]) for item in group),
+        )
+        chars: list[tuple[float, float, float, float]] = []
+        for item in group:
+            chars.extend(item.chars or [])
+        paragraphs.append(
+            TextParagraphInfo(
+                page_index=first.page_index,
+                block_no=first.block_no,
+                line_no=first.line_no,
+                text=text,
+                bbox=bbox,
+                origin=first.origin,
+                font=first.font,
+                size=first.size,
+                color=first.color,
+                flags=first.flags,
+                chars=chars,
+                lines=list(group),
+            )
+        )
+        group.clear()
+
+    for line in lines:
+        if group and _can_merge_lines(group[-1], line):
+            group.append(line)
+        else:
+            flush()
+            group.append(line)
+    flush()
+    return paragraphs
+
+
+def extract_text_paragraphs(page: pymupdf.Page, page_index: int = 0) -> list[TextParagraphInfo]:
+    """提取页面中所有含可见文字的自然段（按文档顺序）。"""
+    return paragraphs_from_lines(extract_text_lines(page, page_index))
+
+
+def paragraph_at(
+    page: pymupdf.Page,
+    point: tuple[float, float] | Sequence[float],
+    page_index: int = 0,
+    padding: float = 2.0,
+) -> TextParagraphInfo | None:
+    """返回包含 / 贴近给定页面坐标点的自然段；没有时返回 None。"""
+    try:
+        px, py = float(point[0]), float(point[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    best: TextParagraphInfo | None = None
+    best_score: tuple[int, float] | None = None
+    for para in extract_text_paragraphs(page, page_index):
+        x0, y0, x1, y1 = para.bbox
+        if not (x0 - padding <= px <= x1 + padding and y0 - padding <= py <= y1 + padding):
+            continue
+        inside = x0 <= px <= x1 and y0 <= py <= y1
+        area = max(1.0, (x1 - x0) * (y1 - y0))
+        score = (0 if inside else 1, area)
+        if best_score is None or score < best_score:
+            best, best_score = para, score
+    return best
+
+
+def find_paragraph_in(
+    paragraphs: Sequence[TextParagraphInfo],
+    text: str,
+    bbox: Sequence[float],
+) -> TextParagraphInfo | None:
+    """在已提取的段落列表里按“文本 + 包围盒”定位匹配段落。"""
+    want = _squash_text(text)
+    if not want:
+        return None
+    try:
+        target = pymupdf.Rect(*[float(v) for v in tuple(bbox)[:4]]).normalize()
+    except (TypeError, ValueError):
+        return None
+    best: TextParagraphInfo | None = None
+    best_score = 0.0
+    for para in paragraphs:
+        if _squash_text(para.text) != want:
+            continue
+        try:
+            rect = pymupdf.Rect(*[float(v) for v in para.bbox[:4]]).normalize()
+        except (TypeError, ValueError):
+            continue
+        inter = rect & target
+        if inter.is_empty:
+            continue
+        score = float(inter.get_area()) / max(1.0, float(rect.get_area()))
+        if score > best_score:
+            best, best_score = para, score
+    if best_score < 0.25:
+        return None
+    return best
+
+
+def find_paragraph(
+    page: pymupdf.Page,
+    text: str,
+    bbox: Sequence[float],
+    page_index: int = 0,
+) -> TextParagraphInfo | None:
+    """按“文本 + 包围盒”重新定位页面上的自然段（找不到返回 None）。"""
+    return find_paragraph_in(extract_text_paragraphs(page, page_index), text, bbox)
+
+
+# ----------------------------------------------------------------------
 # 字体匹配
 # ----------------------------------------------------------------------
 def _has_cjk(text: str) -> bool:
@@ -286,6 +506,16 @@ def _resolve_insert_font(
             return f"Fe{stem}", fontfile
     name = (line.font or "").lower()
     bold = bool(line.flags & 16) or any(k in name for k in ("bold", "black", "heavy", "semibold"))
+    # DOCX 转出的 PDF 常用“等线 / DengXian”：按原字体名直接用系统等线字体文件，
+    # 避免无法无损重放时退回到更粗的微软雅黑（拖动后文字明显变粗）。
+    if "dengxian" in name or "等线" in (line.font or ""):
+        for filename in (("Dengb.ttf", "Deng.ttf") if bold else ("Deng.ttf", "Dengb.ttf")):
+            path = resolve_font_file(filename)
+            if path:
+                stem = "".join(
+                    ch for ch in os.path.splitext(os.path.basename(path))[0].lower() if ch.isalnum()
+                )
+                return f"Fe{stem}", path
     if _has_cjk(text):
         label = _auto_cjk_label(line.font, bold, line.flags)
         fontfile = resolve_font_file(label)
@@ -456,6 +686,7 @@ def _draw_text(
     rgb: tuple[float, float, float],
     fit_width: bool,
     fontname: str | None = None,
+    line_step: float | None = None,
 ) -> tuple[bool, list[int]]:
     """在给定基线位置写入文字（自动选字体；每次写入都嵌入全新字体资源）。
 
@@ -493,7 +724,7 @@ def _draw_text(
             measured = _measure_width(text, size, fontname, fontfile)
             if measured > available:
                 size = max(4.0, size * available / measured)
-    line_step = size * _LINE_HEIGHT_FACTOR
+    step = float(line_step) if line_step and line_step > 0 else size * _LINE_HEIGHT_FACTOR
     try:
         before = {int(x) for x in page.get_contents()}
     except Exception:  # noqa: BLE001 - 读不到内容流时按空集合处理（不影响写入）
@@ -502,7 +733,7 @@ def _draw_text(
         for index, row_text in enumerate(text.split("\n")):
             if not row_text.strip():
                 continue
-            point = pymupdf.Point(origin_x, origin_y + index * line_step)
+            point = pymupdf.Point(origin_x, origin_y + index * step)
             page.insert_text(point, row_text, fontname=fontname,
                              fontsize=size, color=rgb, overlay=True)
     except Exception:  # noqa: BLE001 - 插入失败时尽量回滚由上层 edit() 异常处理
@@ -558,10 +789,25 @@ def replace_text_line(
     origin_x, origin_y = float(line.origin[0]), float(line.origin[1])
     if origin_x <= 0 and origin_y <= 0:
         origin_x, origin_y = float(line.bbox[0]), float(line.bbox[3]) - max(1.0, size * 0.2)
+    # 段落对象：多行新文字的行距沿用原段落的实际行距（单行对象用默认倍数）
+    step: float | None = None
+    source_lines = getattr(line, "lines", None) or []
+    if len(source_lines) >= 2:
+        deltas = []
+        for index in range(1, len(source_lines)):
+            try:
+                delta = float(source_lines[index].origin[1]) - float(source_lines[index - 1].origin[1])
+            except Exception:  # noqa: BLE001
+                continue
+            if delta > 0:
+                deltas.append(delta)
+        if deltas:
+            deltas.sort()
+            step = deltas[len(deltas) // 2] * (size / max(1.0, float(line.size or size)))
     ok, _added = _draw_text(
         page, text, origin_x, origin_y,
         line=line, font_label=(font_label or "").strip() or None,
-        size=size, rgb=rgb, fit_width=fit_width,
+        size=size, rgb=rgb, fit_width=fit_width, line_step=step,
     )
     if not ok:
         return False
@@ -755,21 +1001,31 @@ def replay_text_lines(
         by_norm.setdefault(_norm_font_name(basefont), []).append((resource, ext))
 
     def _identity_h_resource(font_name: object) -> str:
-        """返回可重放字体的 Identity-H Type0 资源名；不满足条件返回空字符串。"""
+        """返回可重放字体的 Identity-H Type0 资源名；不满足条件返回空字符串。
+
+        同名 BaseFont 可能同时存在多个资源（如 DOCX 转出的 PDF 里同一等线粗体既有
+        中文用的 ``Type0 / Identity-H`` 资源，又有拉丁字符用的 ``TrueType`` 资源）。
+        此时不能因为“同名资源多于一个”就放弃：只在该字体的候选资源中筛选
+        ``Type0 / Identity-H`` 的那一个，唯一匹配即可无损重放。
+        """
         candidates = by_norm.get(_norm_font_name(font_name), [])
-        if len(candidates) != 1:
+        if not candidates:
             return ""
-        resource, ext = candidates[0]
-        if ext in ("n/a", ""):
-            return ""  # 内置 / 未嵌入字体：调用方走“复用资源名 + insert_text”路径
-        for entry in entries:
-            try:
-                if (str(entry[4]) == resource and str(entry[2]) == "Type0"
-                        and str(entry[5]) == "Identity-H"):
-                    return resource
-            except Exception:  # noqa: BLE001
-                continue
-        return ""
+        matched: list[str] = []
+        for resource, ext in candidates:
+            if ext in ("n/a", ""):
+                continue  # 内置 / 未嵌入字体：调用方走“复用资源名 + insert_text”路径
+            for entry in entries:
+                try:
+                    if (str(entry[4]) == resource and str(entry[2]) == "Type0"
+                            and str(entry[5]) == "Identity-H"):
+                        matched.append(resource)
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+        if len(matched) != 1:
+            return ""
+        return matched[0]
 
     try:
         traces = list(page.get_texttrace())
@@ -819,11 +1075,56 @@ def replay_text_lines(
             if (box.x0 - _REPLAY_PAD <= c["ox"] <= box.x1 + _REPLAY_PAD
                 and box.y0 - _REPLAY_PAD <= c["oy"] <= box.y1 + _REPLAY_PAD)
         ]
-        if not mine or any(not c["ok"] for c in mine):
+        if not mine:
             continue
-        mine.sort(key=lambda c: (round(c["oy"], 1), c["ox"]))
-        got = "".join(chr(c["ucs"]) for c in mine if 0 < c["ucs"] < 0x110000)
-        if _squash_text(got) != _squash_text(line.text):
+        # 包围盒边缘可能蹭到上下邻行的字符（例如行箱覆盖到下一行的上伸部），
+        # 优先只保留与行基线同一水平基线的字符；但同一显示行也可能混排多个基线
+        # （如表格相邻列），因此若基线组匹配不完整，再按横坐标顺序尝试整行。
+        try:
+            origin_y = float(line.origin[1])
+        except Exception:  # noqa: BLE001
+            origin_y = None
+        # PDF 文本提取会按字距“推断”空格（如 ``5 个`` / ``标准分类``），而实际绘制
+        # 可能没有空格字形或在字间有额外空格字形；重放用的是实际字形与坐标，因此
+        # 比对时忽略全部空白字符。另外行框边缘可能贴到相邻字符（表格列），按本行
+        # 非空白文本逐字匹配，匹配完成后多出的字符舍去。
+        want_compact = "".join(str(line.text or "").split())
+
+        def _pick_chars(candidates: list[dict]) -> list[dict] | None:
+            picked: list[dict] = []
+            matched = 0
+            for c in candidates:
+                ch = chr(c["ucs"]) if 0 < c["ucs"] < 0x110000 else ""
+                if c["ok"] and ch and not ch.isspace():
+                    if matched >= len(want_compact) or ch != want_compact[matched]:
+                        break
+                    matched += 1
+                picked.append(c)
+            return picked if matched == len(want_compact) else None
+
+        baseline = (
+            [c for c in mine if abs(c["oy"] - origin_y) <= 1.0]
+            if origin_y is not None else []
+        )
+        selected = None
+        if baseline:
+            baseline.sort(key=lambda c: (round(c["oy"], 1), c["ox"]))
+            selected = _pick_chars(baseline)
+        if selected is None:
+            # 多个基线混排（相邻单元格 / 上下标）：按横向阅读顺序逐字匹配，
+            # 各字符仍用自己原始基线坐标重放，位置与字号保持原样。
+            by_x = sorted(mine, key=lambda c: (c["ox"], c["oy"]))
+            selected = _pick_chars(by_x)
+        if selected is None:
+            continue
+        mine = selected
+        # 不支持重放的字符只允许是不可见空白（常见：行尾空格由 SimSun / Arial 等
+        # 另一种字体绘制）；非空白字符无法无损重放时仍退回通用重写。
+        if any(
+            not c["ok"]
+            for c in mine
+            if not (0 < c["ucs"] < 0x110000 and chr(c["ucs"]).isspace())
+        ):
             continue
         dx, dy = offsets[index]
         parts: list[bytes] = [b"q\nBT\n"]
@@ -832,6 +1133,8 @@ def replay_text_lines(
         cur_color: tuple[float, float, float] | None = None
         valid = True
         for c in mine:
+            if not c["ok"]:
+                continue  # 已放行的空白字符：不输出字形
             rgb = tuple(c["color"])[:3]
             r, g, b = (float(rgb[0]), float(rgb[1]), float(rgb[2]))
             if c["resource"] != cur_font or abs(c["size"] - cur_size) > 1e-9:
@@ -856,7 +1159,7 @@ def replay_text_lines(
         parts.append(b"ET\nQ\n")
         result[index] = ReplayStroke(
             data=b"".join(parts),
-            resources=tuple(sorted({c["resource"] for c in mine})),
+            resources=tuple(sorted({c["resource"] for c in mine if c["ok"]})),
         )
     return result
 
@@ -925,11 +1228,17 @@ def line_color_hex(line: TextLineInfo) -> str:
 
 __all__ = [
     "TextLineInfo",
+    "TextParagraphInfo",
     "ReplayStroke",
     "extract_text_lines",
+    "extract_text_paragraphs",
+    "paragraphs_from_lines",
     "line_at",
+    "paragraph_at",
     "find_line",
     "find_line_in",
+    "find_paragraph",
+    "find_paragraph_in",
     "match_font_resource",
     "replay_text_lines",
     "redact_text_lines",

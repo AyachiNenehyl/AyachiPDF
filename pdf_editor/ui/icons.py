@@ -206,6 +206,17 @@ def _draw_shape(p: QPainter) -> None:
     p.drawEllipse(QRectF(11, 10, 10, 10))
 
 
+def _draw_smart_pen(p: QPainter) -> None:
+    # 一支笔 + 自动修正的星点 / 圆
+    p.drawLine(QPointF(4, 20), QPointF(13, 9))
+    p.drawLine(QPointF(13, 9), QPointF(16, 11))
+    p.drawLine(QPointF(4, 20), QPointF(3, 22))
+    p.drawLine(QPointF(3, 22), QPointF(6, 21))
+    p.drawEllipse(QRectF(13.5, 4, 7, 7))
+    p.drawLine(QPointF(15, 14), QPointF(21, 14))
+    p.drawLine(QPointF(18, 11), QPointF(18, 17))
+
+
 def _draw_image(p: QPainter) -> None:
     p.drawRect(QRectF(3, 5, 18, 14))
     path = QPainterPath()
@@ -371,6 +382,7 @@ _DRAWERS = {
     "highlight": _draw_highlight,
     "ink": _draw_ink,
     "shape": _draw_shape,
+    "smart_pen": _draw_smart_pen,
     "image": _draw_image,
     "note": _draw_note,
     "watermark": _draw_watermark,

@@ -1668,7 +1668,7 @@ class TestResizeGuiInteraction:
         hooks.edit_text_calls.clear()
         before = window.document.to_bytes()
         canvas = window._page_view.canvas()
-        for x, y in ((150, 340), (130, 630), (460, 690)):
+        for x, y in ((150, 340), (130, 630), (460, 650)):
             QTest.mouseDClick(canvas, Qt.LeftButton, Qt.NoModifier,
                               canvas_point(window, 0, x, y))
             settle(qapp)
@@ -2000,9 +2000,13 @@ class TestOriginalShapesCore:
             text_hit = overlays.hit_test(objects, (250.0, 637.0))
             assert text_hit is not None and text_hit.source == overlays.SOURCE_TEXT, \
                 f"表格内文字应优先于表格图形：{text_hit}"
-            shape_hit = overlays.hit_test(objects, (460.0, 690.0))
+            # v2.0.0：表格单元格内部空白不再命中整组表格（只在线条笔画上命中）
+            blank_cell = overlays.hit_test(objects, (460.0, 690.0))
+            assert blank_cell is None, f"表格空白格不应命中表格图形：{blank_cell}"
+            # 点表格线条仍命中整组表格图形
+            shape_hit = overlays.hit_test(objects, (460.0, 650.0))
             assert shape_hit is not None and shape_hit.source == overlays.SOURCE_SHAPE, \
-                f"表格空白处应命中表格图形：{shape_hit}"
+                f"表格线条处应命中表格图形：{shape_hit}"
             assert "表格" in shape_hit.label
             blank = overlays.hit_test(objects, (540.0, 250.0))
             assert blank is None, f"空白处不应命中对象：{blank}"
@@ -2427,7 +2431,7 @@ class TestOriginalShapesCore:
 class TestOriginalShapesGui:
     def test_click_table_text_selects_text_and_blank_cell_selects_shape(self, qapp, window, hooks,
                                                                        workdir):
-        """点表格内文字选中文字行；点表格空白格选中表格图形组。"""
+        """点表格内文字选中文字行；点表格空白格不选中任何对象；点表格线条选中表格图形组。"""
         open_file(qapp, window, build_pdf(workdir))
         select_tool(window, qapp)
         click_canvas(window, 0, 256, 637)      # “表内文字”
@@ -2437,12 +2441,29 @@ class TestOriginalShapesGui:
         assert first.source == overlays.SOURCE_TEXT and "表内文字" in first.text, \
             f"表格内文字应优先选中文字：{first.source} {first.label}"
 
+        # v2.0.0（需求4）：表格空白处不选中 / 不拖动整个表格，光标恢复普通箭头
         click_canvas(window, 0, 460, 690)      # 表格右下空白格
+        settle(qapp)
+        assert window._selected_objects == [], \
+            f"表格空白格不应选中整组表格：{window._selected_objects}"
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtCore import QPointF, QEvent
+        canvas = window._page_view.canvas()
+        pos = canvas_point(window, 0, 460, 690)
+        hover = QMouseEvent(
+            QEvent.MouseMove, QPointF(pos), QPointF(canvas.mapToGlobal(pos)),
+            Qt.NoButton, Qt.NoButton, Qt.NoModifier,
+        )
+        QApplication.sendEvent(canvas, hover)
+        qapp.processEvents()
+        assert canvas.cursor().shape() == Qt.ArrowCursor, "表格空白处悬停应显示普通箭头光标"
+
+        click_canvas(window, 0, 460, 650)      # 表格横线
         settle(qapp)
         assert len(window._selected_objects) == 1
         second = window._selected_objects[0]
         assert second.source == overlays.SOURCE_SHAPE and "表格" in second.label, \
-            f"表格空白处应选中表格图形：{second.source} {second.label}"
+            f"表格线条处应选中表格图形：{second.source} {second.label}"
         assert "原有图形" in window._status_label.text()
 
     def test_full_page_marquee_and_shift_add_in_gui(self, qapp, window, hooks, workdir):
@@ -2468,7 +2489,7 @@ class TestOriginalShapesGui:
         open_file(qapp, window, build_pdf(workdir))
         select_tool(window, qapp)
         before_bytes = window.document.to_bytes()
-        click_canvas(window, 0, 460, 690)
+        click_canvas(window, 0, 460, 650)
         settle(qapp)
         assert window._selected_objects[0].source == overlays.SOURCE_SHAPE
         key_click(window._page_view.canvas(), Qt.Key_Delete)
@@ -2614,7 +2635,7 @@ class TestOriginalShapesGui:
         """属性面板对原有图形只展示“不支持修改样式”提示、不写入文档；图层面板不列原有图形。"""
         open_file(qapp, window, build_pdf(workdir))
         select_tool(window, qapp)
-        click_canvas(window, 0, 460, 690)
+        click_canvas(window, 0, 460, 650)
         settle(qapp)
         assert window._selected_objects[0].source == overlays.SOURCE_SHAPE
         assert "原有图形" in window._properties._title.text()

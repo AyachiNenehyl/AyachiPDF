@@ -243,6 +243,8 @@ def hooks(qapp, monkeypatch):
         def getOpenFileNames(*_args, **_kwargs):
             if h.open_files_results:
                 return (h.open_files_results.pop(0), "PDF 文件 (*.pdf)")
+            if h.open_file_results:
+                return ([h.open_file_results.pop(0)], "PDF 文件 (*.pdf)")
             return ([], "")
 
         @staticmethod

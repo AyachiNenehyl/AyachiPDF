@@ -37,6 +37,7 @@ SUBJECT_ELLIPSE = "椭圆"
 SUBJECT_LINE = "直线"
 SUBJECT_ARROW = "箭头"
 SUBJECT_NOTE = "便签"
+SUBJECT_NOTE_REPLY = "便签回复"
 
 # PDF 注释原始子类型 -> 中文名称
 ANNOT_KIND_NAMES = {
@@ -90,6 +91,8 @@ class AnnotationInfo:
     ours: bool
     content: str = ""
     uid: str = ""  # 批注唯一标识（对应 PDF 的 /NM）；为空表示文档未提供
+    parent_xref: int = 0  # 回复批注所回复的父批注 xref（/IRT）；0 表示不是回复
+    is_reply: bool = False  # 是否为便签回复
 
 
 # ----------------------------------------------------------------------
@@ -662,6 +665,102 @@ def add_note(
     return True
 
 
+def _annot_parent_xref(doc: pymupdf.Document, annot: pymupdf.Annot) -> int:
+    """读取批注的 ``/IRT``（回复的父批注 xref）；没有时返回 0。"""
+    try:
+        kind, value = doc.xref_get_key(int(annot.xref), "IRT")
+    except Exception:  # noqa: BLE001
+        return 0
+    if kind == "xref":
+        try:
+            return int(str(value).split()[0])
+        except Exception:  # noqa: BLE001
+            return 0
+    return 0
+
+
+def add_note_reply(
+    page: pymupdf.Page,
+    parent_xref: int,
+    text: str,
+    *,
+    color: Sequence[float] = (1.0, 0.78, 0.21),
+) -> bool:
+    """在便签下添加一条回复批注（PDF /IRT 回复，隐藏图标不遮挡页面）。"""
+    content = (text or "").strip()
+    if not content:
+        return False
+    parent = None
+    try:
+        for annot in page.annots() or []:
+            if int(annot.xref) == int(parent_xref):
+                parent = annot
+                break
+    except Exception:  # noqa: BLE001
+        parent = None
+    if parent is None:
+        return False
+    try:
+        info = parent.info or {}
+        if not is_own_mark(info.get("title")):
+            return False
+        rect = pyrect = parent.rect
+        point = pymupdf.Point(float(pyrect.x0) + 2.0, float(pyrect.y0) + 2.0)
+    except Exception:  # noqa: BLE001
+        point = pymupdf.Point(20.0, 20.0)
+    try:
+        annot = page.add_text_annot(point, content, icon="Comment")
+        annot.set_colors(stroke=tuple(float(c) for c in list(color)[:3]))
+        _stamp_identity(annot, page, SUBJECT_NOTE_REPLY, content)
+        doc = page.parent
+        doc.xref_set_key(int(annot.xref), "IRT", f"{int(parent_xref)} 0 R")
+        # 隐藏回复图标：回复只在便签小窗 / 批注列表里查看，不额外在页面上堆图标
+        doc.xref_set_key(int(annot.xref), "F", "2")
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def note_thread(
+    doc: pymupdf.Document, page_index: int, note_xref: int
+) -> list[AnnotationInfo]:
+    """返回某条便签下的所有回复（按出现顺序）。"""
+    replies: list[AnnotationInfo] = []
+    if page_index < 0 or page_index >= doc.page_count:
+        return replies
+    page = doc[page_index]
+    try:
+        annots = list(page.annots() or [])
+    except Exception:  # noqa: BLE001
+        return replies
+    for annot in annots:
+        try:
+            raw_type = str(annot.type[1])
+            if raw_type == "Popup":
+                continue
+            parent = _annot_parent_xref(doc, annot)
+            if parent != int(note_xref):
+                continue
+            info = annot.info or {}
+            content = str(info.get("content") or "")
+            replies.append(
+                AnnotationInfo(
+                    page_index=page_index,
+                    xref=int(annot.xref),
+                    kind="便签回复",
+                    summary=_clip(content, 28) or "回复",
+                    ours=is_own_mark(info.get("title")),
+                    content=content,
+                    uid=_annot_unique_name(doc, annot),
+                    parent_xref=parent,
+                    is_reply=True,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            continue
+    return replies
+
+
 # ----------------------------------------------------------------------
 # 图片 / 签名（写入页面内容）
 # ----------------------------------------------------------------------
@@ -836,15 +935,24 @@ def list_annotations(doc: pymupdf.Document, only_ours: bool = False) -> list[Ann
             if only_ours and not ours:
                 continue
             kind = _annot_kind(annot)
+            parent_xref = _annot_parent_xref(doc, annot)
+            is_reply = bool(parent_xref) or str(info.get("subject") or "") == SUBJECT_NOTE_REPLY
+            if is_reply:
+                kind = "便签回复"
+            summary = _annot_summary(annot, kind)
+            if kind == "便签回复":
+                summary = _clip(str(info.get("content") or ""), 28) or "回复"
             result.append(
                 AnnotationInfo(
                     page_index=page_index,
                     xref=int(annot.xref),
                     kind=kind,
-                    summary=_annot_summary(annot, kind),
+                    summary=summary,
                     ours=ours,
                     content=str(info.get("content") or ""),
                     uid=_annot_unique_name(doc, annot),
+                    parent_xref=parent_xref,
+                    is_reply=is_reply,
                 )
             )
     return result
@@ -893,7 +1001,23 @@ def delete_annotation(doc: pymupdf.Document, page_index: int, xref: int, uid: st
             if not uid or actual != uid:
                 return False
         try:
+            # 删除便签时级联删除它下面的所有回复（/IRT 指向该便签）
+            try:
+                reply_xrefs = [
+                    int(other.xref)
+                    for other in list(page.annots() or [])
+                    if int(other.xref) != int(annot.xref)
+                    and _annot_parent_xref(doc, other) == int(annot.xref)
+                ]
+            except Exception:  # noqa: BLE001
+                reply_xrefs = []
             page.delete_annot(annot)
+            for other in list(page.annots() or []):
+                if int(other.xref) in reply_xrefs:
+                    try:
+                        page.delete_annot(other)
+                    except Exception:  # noqa: BLE001
+                        pass
             return True
         except Exception:  # noqa: BLE001
             return False

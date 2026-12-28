@@ -142,8 +142,16 @@ def main(argv: list[str] | None = None) -> int:
 
     files = [item for item in arguments[1:] if not item.startswith("-") and os.path.isfile(item)]
     if files:
-        # 支持 PDF 直接打开；DOCX 由 open_input_file 路由为“先转换再打开”
-        QTimer.singleShot(0, lambda: window.open_input_file(files[0]))
+        def _open_cli_files() -> None:
+            # 支持 PDF 直接打开；DOCX 由 open_input_file 路由为“先转换再打开”；
+            # 多个文件依次在各自标签页打开（从第 2 个起新开标签，不覆盖第一个）
+            for index, item in enumerate(files):
+                if index == 0:
+                    window.open_input_file(item)
+                else:
+                    window.open_input_file(item, new_tab=True)
+
+        QTimer.singleShot(0, _open_cli_files)
 
     return app.exec()
 

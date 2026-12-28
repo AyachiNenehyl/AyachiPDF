@@ -158,6 +158,9 @@ class MovableObject:
     bold: bool = False                  # overlay 文字加粗
     italic: bool = False                # overlay 文字斜体
     opacity: float = 1.0                # 不透明度（1.0 表示不透明）
+    # 图形对象的可命中笔画线段（显示坐标，(x0, y0, x1, y1) 列表）：非空时点选 / 悬停
+    # 只命中线段附近（容差内），包围盒内部的空白处不算命中（避免点表格空白处选中整表）
+    hit_strokes: tuple = ()
 
 
 # ======================================================================
@@ -554,6 +557,13 @@ def list_movable_objects(doc: pymupdf.Document, page_index: int) -> list[Movable
             continue
         kind = str(info.get("kind") or OVERLAY_TEXT)
         label = str(info.get("label") or "") or ("图片" if kind == OVERLAY_IMAGE else "文字")
+        hit_strokes: tuple = ()
+        if kind == OVERLAY_SHAPE:
+            shape_data = info.get("shape")
+            shape_drawings = shape_data.get("drawings") if isinstance(shape_data, dict) else None
+            if (isinstance(shape_drawings, list) and shape_drawings
+                    and not _drawings_have_fill(shape_drawings, base_box)):
+                hit_strokes = _shape_hit_strokes(shape_drawings, page, base_box)
         objects.append(
             MovableObject(
                 key=(SOURCE_OVERLAY, page_index, ident),
@@ -573,6 +583,7 @@ def list_movable_objects(doc: pymupdf.Document, page_index: int) -> list[Movable
                 bold=bool(info.get("bold")),
                 italic=bool(info.get("italic")),
                 opacity=_safe_opacity(info.get("opacity")),
+                hit_strokes=hit_strokes,
             )
         )
 
@@ -736,8 +747,88 @@ def _overlay_shape_rects(page: pymupdf.Page) -> list[pymupdf.Rect]:
     return rects
 
 
+def _is_page_background_drawing(drawing: dict, page: pymupdf.Page) -> bool:
+    """判断一个 ``get_drawings()`` 图形是否为“整页背景矩形”（如 DOCX 转 PDF 的白底）。
+
+    这类背景``type='f'``、单个矩形、纯填充无描边、不透明，且覆盖页面绝大部分
+    （≥90% 宽高）。它必须排除在“原有图形”之外：否则会与页面上所有表格 / 横线
+    相交并把它们并成整页一组；拖动 / 缩放重绘时背景被按新包围盒重画（或随图形
+    升到顶层），把框内原有文字整片盖住（表现为文字被覆盖 / 消失）。
+    """
+    if not isinstance(drawing, dict):
+        return False
+    if str(drawing.get("type") or "").strip().lower() != "f":
+        return False
+    if drawing.get("color"):
+        return False  # 有描边：不是纯背景
+    fill = drawing.get("fill")
+    if not fill:
+        return False
+    if drawing.get("fill_opacity") is not None:
+        if _safe_opacity(drawing.get("fill_opacity")) < 0.99:
+            return False
+    items = drawing.get("items") or []
+    if len(items) != 1 or not items[0] or str(items[0][0]) != "re":
+        return False
+    box = _drawing_bbox(drawing)
+    if box is None:
+        return False
+    try:
+        mb = pymupdf.Rect(page.mediabox)
+    except Exception:  # noqa: BLE001 - 页面失效
+        return False
+    pw, ph = float(mb.width), float(mb.height)
+    if pw <= 1.0 or ph <= 1.0:
+        return False
+    return (
+        float(box.width) >= pw * 0.9
+        and float(box.height) >= ph * 0.9
+        and float(box.x0) <= float(mb.x0) + pw * 0.05
+        and float(box.y0) <= float(mb.y0) + ph * 0.05
+        and float(box.x1) >= float(mb.x1) - pw * 0.05
+        and float(box.y1) >= float(mb.y1) - ph * 0.05
+    )
+
+
+def _is_normalized_background_drawing(drawing: dict) -> bool:
+    """判断 overlay 标记里保存的归一化图形项是否为整页白底（兼容旧版本保存的文档）。
+
+    旧版本把整页白底连同表格 / 横线一起保存进了 ``shape.drawings``：白色纯填充、
+    占满整个组包围盒（归一化坐标 0~1）。重绘时排除它即可让已损坏的文档在再次缩放
+    后恢复正常显示。
+    """
+    if not isinstance(drawing, dict):
+        return False
+    if str(drawing.get("type") or "").strip().lower() != "f":
+        return False
+    if drawing.get("color"):
+        return False
+    fill = drawing.get("fill")
+    try:
+        rgb = [float(c) for c in list(fill or [])[:3]]
+    except (TypeError, ValueError):
+        return False
+    if len(rgb) < 3 or any(c < 0.97 for c in rgb):
+        return False
+    if drawing.get("fill_opacity") is not None:
+        if _safe_opacity(drawing.get("fill_opacity")) < 0.99:
+            return False
+    items = drawing.get("items") or []
+    if len(items) != 1 or not items[0] or str(items[0][0]) != "re":
+        return False
+    item = items[0]
+    try:
+        x0, y0, x1, y1 = (float(item[1]), float(item[2]), float(item[3]), float(item[4]))
+    except (IndexError, TypeError, ValueError):
+        return False
+    return x0 <= 0.02 and y0 <= 0.02 and x1 >= 0.98 and y1 >= 0.98
+
+
 def _page_shape_groups(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, list[dict]]]:
     """把 ``page.get_drawings()`` 的矢量图形按“包围盒相交 / 接触”合并成组。
+
+    整页背景矩形（:func:`_is_page_background_drawing`）只用于连通分组、不进入组的
+    图形数据与组包围盒，避免它被选中 / 重绘时盖住原有文字（见该函数说明）。
 
     Returns:
         ``[(组包围盒（未旋转页面坐标）, [drawing dict, ...]), ...]``，按 (y0, x0) 排序；
@@ -750,7 +841,7 @@ def _page_shape_groups(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, list[dict
         return []
     annot_rects = _page_annot_rects(page)
     overlay_shape_rects = _overlay_shape_rects(page)
-    entries: list[tuple[pymupdf.Rect, dict]] = []
+    entries: list[tuple[pymupdf.Rect, dict, bool]] = []
     for drawing in raw:
         if not isinstance(drawing, dict):
             continue
@@ -763,7 +854,7 @@ def _page_shape_groups(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, list[dict
             continue  # 批注外观：不是页面原有图形
         if overlay_shape_rects and _covered_by(box, overlay_shape_rects, ratio=0.9):
             continue  # 本软件 overlay 图形：不是页面原有图形（避免与实际相邻的组被并组）
-        entries.append((box, drawing))
+        entries.append((box, drawing, _is_page_background_drawing(drawing, page)))
     if not entries:
         return []
     count = len(entries)
@@ -792,12 +883,15 @@ def _page_shape_groups(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, list[dict
     result: list[tuple[pymupdf.Rect, list[dict]]] = []
     for indices in groups.values():
         indices.sort()
-        boxes = [entries[i][0] for i in indices]
+        content = [i for i in indices if not entries[i][2]]
+        if not content:
+            continue  # 整页背景单成一组：不属于可选择的原有图形
+        boxes = [entries[i][0] for i in content]
         merged = pymupdf.Rect(
             min(b.x0 for b in boxes), min(b.y0 for b in boxes),
             max(b.x1 for b in boxes), max(b.y1 for b in boxes),
         )
-        result.append((merged, [entries[i][1] for i in indices]))
+        result.append((merged, [entries[i][1] for i in content]))
     result.sort(key=lambda item: (round(item[0].y0, 2), round(item[0].x0, 2)))
     return result
 
@@ -827,6 +921,240 @@ def _describe_drawings(drawings: Sequence[dict]) -> str:
     if rects > 1 and lines == 0 and curves == 0:
         return "矩形组合"
     return "图形"
+
+
+def _numeric_items(drawing: dict) -> list[tuple]:
+    """把 ``get_drawings()`` 的 items 转成纯数值元组（绝对坐标）。"""
+    out: list[tuple] = []
+    for item in drawing.get("items") or []:
+        if not item:
+            continue
+        tag = str(item[0])
+        try:
+            if tag == "re":
+                r = pymupdf.Rect(item[1]).normalize()
+                out.append(("re", float(r.x0), float(r.y0), float(r.x1), float(r.y1)))
+            elif tag == "l":
+                p1, p2 = item[1], item[2]
+                out.append(("l", float(p1.x), float(p1.y), float(p2.x), float(p2.y)))
+            elif tag == "qu":
+                q = item[1]
+                out.append((
+                    "qu", float(q.ul.x), float(q.ul.y), float(q.ur.x), float(q.ur.y),
+                    float(q.ll.x), float(q.ll.y), float(q.lr.x), float(q.lr.y),
+                ))
+            elif tag == "c":
+                p1, p2, p3, p4 = item[1], item[2], item[3], item[4]
+                out.append((
+                    "c", float(p1.x), float(p1.y), float(p2.x), float(p2.y),
+                    float(p3.x), float(p3.y), float(p4.x), float(p4.y),
+                ))
+        except Exception:  # noqa: BLE001 - 个别非法路径项跳过
+            continue
+    return out
+
+
+def _segments_from_items(
+    items: Sequence[tuple], width: float, mapper
+) -> list[tuple[float, float, float, float]]:
+    """把一组路径项转成可命中线段列表（坐标经 ``mapper(x, y)`` 映射）。
+
+    规则：
+    - ``l``（直线段）：线段本身；
+    - ``re``（矩形）：细条（宽或高 ≤ 2pt + 线宽，常见于表格线的填充细矩形）取中心线；
+      大矩形只取四条边框（内部空白不算命中）；
+    - ``qu``（四边形）：四条边；
+    - ``c``（三次贝塞尔）：采样 8 段折线近似。
+    """
+    segs: list[tuple[float, float, float, float]] = []
+    pad = 2.0 + min(4.0, max(0.0, float(width or 0.0)))
+    for item in items:
+        tag = str(item[0])
+        try:
+            if tag == "re":
+                x0, y0, x1, y1 = (float(item[1]), float(item[2]), float(item[3]), float(item[4]))
+                if x1 < x0:
+                    x0, x1 = x1, x0
+                if y1 < y0:
+                    y0, y1 = y1, y0
+                ax0, ay0 = mapper(x0, y0)
+                ax1, ay1 = mapper(x1, y1)
+                tw, th = abs(ax1 - ax0), abs(ay1 - ay0)
+                if th <= pad or tw <= pad:
+                    if th <= pad and tw > pad:
+                        cy = (ay0 + ay1) / 2.0
+                        segs.append((ax0, cy, ax1, cy))
+                    elif tw <= pad and th > pad:
+                        cx = (ax0 + ax1) / 2.0
+                        segs.append((cx, ay0, cx, ay1))
+                    else:
+                        cx, cy = (ax0 + ax1) / 2.0, (ay0 + ay1) / 2.0
+                        segs.append((cx, cy, cx, cy))
+                else:
+                    segs.append((ax0, ay0, ax1, ay0))
+                    segs.append((ax1, ay0, ax1, ay1))
+                    segs.append((ax1, ay1, ax0, ay1))
+                    segs.append((ax0, ay1, ax0, ay0))
+            elif tag == "l":
+                ax0, ay0 = mapper(float(item[1]), float(item[2]))
+                ax1, ay1 = mapper(float(item[3]), float(item[4]))
+                segs.append((ax0, ay0, ax1, ay1))
+            elif tag == "qu" and len(item) >= 10:
+                pts = [mapper(float(item[i]), float(item[i + 1])) for i in (1, 3, 5, 7)]
+                for index in range(4):
+                    p, q = pts[index], pts[(index + 1) % 4]
+                    segs.append((p[0], p[1], q[0], q[1]))
+            elif tag == "c" and len(item) >= 10:
+                p0 = mapper(float(item[1]), float(item[2]))
+                p1 = mapper(float(item[3]), float(item[4]))
+                p2 = mapper(float(item[5]), float(item[6]))
+                p3 = mapper(float(item[7]), float(item[8]))
+                prev = p0
+                for step in range(1, 9):
+                    t = step / 8.0
+                    mt = 1.0 - t
+                    bx = mt ** 3 * p0[0] + 3 * mt * mt * t * p1[0] + 3 * mt * t * t * p2[0] + t ** 3 * p3[0]
+                    by = mt ** 3 * p0[1] + 3 * mt * mt * t * p1[1] + 3 * mt * t * t * p2[1] + t ** 3 * p3[1]
+                    segs.append((prev[0], prev[1], bx, by))
+                    prev = (bx, by)
+        except Exception:  # noqa: BLE001
+            continue
+    return segs
+
+
+def _drawings_have_fill(drawings: Sequence[dict], bbox: pymupdf.Rect | None = None) -> bool:
+    """图形组是否包含“实质填充”的可见区域（填充形状内部也可命中 / 框选）。
+
+    只把占包围盒面积 ≥ 12% 的非白色填充视为实心图形：表格线常以很细的填充矩形
+    表示（面积占比极小），带白色背景的整页图形也不应让整页任意空白都能被点中。
+    """
+    if bbox is None:
+        return False
+    total = float(bbox.width) * float(bbox.height)
+    if total <= 1e-9:
+        return False
+
+    def drawing_area(drawing: dict) -> float:
+        rect = drawing.get("rect")
+        if rect is not None:
+            try:
+                box = pymupdf.Rect(rect)
+                return max(0.0, float(box.width) * float(box.height))
+            except Exception:  # noqa: BLE001
+                pass
+        # 归一化图形数据：按各路径项在包围盒内的相对坐标估算面积
+        min_u = min_v = float("inf")
+        max_u = max_v = float("-inf")
+        for item in drawing.get("items") or []:
+            if not item:
+                continue
+            tag = str(item[0])
+            try:
+                if tag in ("re", "l"):
+                    xs, ys = [float(item[1]), float(item[3])], [float(item[2]), float(item[4])]
+                elif tag in ("qu", "c"):
+                    xs = [float(v) for v in item[1:9:2]]
+                    ys = [float(v) for v in item[2:9:2]]
+                else:
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            min_u, max_u = min(min_u, min(xs)), max(max_u, max(xs))
+            min_v, max_v = min(min_v, min(ys)), max(max_v, max(ys))
+        if min_u == float("inf"):
+            return 0.0
+        return max(0.0, (max_u - min_u) * (max_v - min_v)) * total
+
+    for drawing in drawings or []:
+        if not isinstance(drawing, dict):
+            continue
+        fill = drawing.get("fill")
+        if fill is None:
+            continue
+        try:
+            vals = [float(v) for v in fill]
+        except (TypeError, ValueError):
+            continue
+        if vals and min(vals[:3]) < 0.95 and drawing_area(drawing) >= 0.12 * total:
+            return True
+    return False
+
+
+def _shape_hit_strokes(
+    drawings: Sequence[dict], page: pymupdf.Page, bbox: pymupdf.Rect | None = None
+) -> tuple:
+    """计算一组图形的可命中笔画线段（显示坐标）；``bbox`` 给出时 drawings 为归一化数据。"""
+    try:
+        rotated = int(page.rotation)
+    except Exception:  # noqa: BLE001
+        rotated = 0
+    matrix = page.rotation_matrix if rotated else None
+    height = float(page.mediabox.height) if matrix is not None else 0.0
+
+    if bbox is None:
+        def mapper(x: float, y: float) -> tuple[float, float]:
+            if matrix is None:
+                return x, y
+            pt = pymupdf.Point(x, y) * matrix
+            return float(pt.x), float(pt.y)
+        source_items = None
+    else:
+        bx0, by0, bw, bh = float(bbox.x0), float(bbox.y0), float(bbox.width), float(bbox.height)
+
+        def mapper(u: float, v: float) -> tuple[float, float]:  # type: ignore[misc]
+            x, y = bx0 + u * bw, by0 + v * bh
+            if matrix is None:
+                return x, y
+            pt = pymupdf.Point(x, y) * matrix
+            return float(pt.x), float(pt.y)
+        source_items = "normalized"
+
+    segs: list[tuple[float, float, float, float]] = []
+    for drawing in drawings or []:
+        if not isinstance(drawing, dict):
+            continue
+        width = _safe_float(drawing.get("width"), 0.0) or 0.0
+        if source_items is None:
+            items = _numeric_items(drawing)
+        else:
+            items = []
+            for item in drawing.get("items") or []:
+                if not item:
+                    continue
+                tag = str(item[0])
+                try:
+                    if tag == "re":
+                        items.append(("re", float(item[1]), float(item[2]), float(item[3]), float(item[4])))
+                    elif tag == "l":
+                        items.append(("l", float(item[1]), float(item[2]), float(item[3]), float(item[4])))
+                    elif tag == "qu":
+                        items.append(("qu",) + tuple(float(v) for v in item[1:9]))
+                    elif tag == "c":
+                        items.append(("c",) + tuple(float(v) for v in item[1:9]))
+                except Exception:  # noqa: BLE001
+                    continue
+        segs.extend(_segments_from_items(items, width, mapper))
+    return tuple(segs)
+
+
+def _point_segment_distance(px: float, py: float, seg: Sequence[float]) -> float:
+    """点到线段的距离（线段为 ``(x0, y0, x1, y1)``）。"""
+    x0, y0, x1, y1 = float(seg[0]), float(seg[1]), float(seg[2]), float(seg[3])
+    dx, dy = x1 - x0, y1 - y0
+    length_sq = dx * dx + dy * dy
+    if length_sq <= 1e-12:
+        return ((px - x0) ** 2 + (py - y0) ** 2) ** 0.5
+    t = ((px - x0) * dx + (py - y0) * dy) / length_sq
+    t = max(0.0, min(1.0, t))
+    return ((px - (x0 + t * dx)) ** 2 + (py - (y0 + t * dy)) ** 2) ** 0.5
+
+
+def _near_strokes(strokes: Sequence[Sequence[float]], px: float, py: float, tolerance: float) -> bool:
+    """点是否落在任一笔画线段的容差范围内。"""
+    for seg in strokes:
+        if _point_segment_distance(px, py, seg) <= tolerance:
+            return True
+    return False
 
 
 def list_source_objects(doc: pymupdf.Document, page_index: int) -> list[MovableObject]:
@@ -867,9 +1195,9 @@ def list_source_objects(doc: pymupdf.Document, page_index: int) -> list[MovableO
     ]
     objects: list[MovableObject] = []
 
-    # 1) 原有文字行
+    # 1) 原有文字（按自然段：同一段落的多行合并为一个对象，框选 / 改字 / 拖动都按段）
     try:
-        lines = text_edit.extract_text_lines(page, page_index)
+        lines = text_edit.extract_text_paragraphs(page, page_index)
     except Exception:  # noqa: BLE001 - 文字提取失败按“没有原有文字”处理
         lines = []
     for line in lines:
@@ -965,6 +1293,8 @@ def list_source_objects(doc: pymupdf.Document, page_index: int) -> list[MovableO
                 source=SOURCE_SHAPE,
                 ident=ident,
                 xref=0,
+                hit_strokes=(() if _drawings_have_fill(drawings, group_box)
+                             else _shape_hit_strokes(drawings, page)),
             )
         )
     return objects
@@ -998,6 +1328,12 @@ def hit_test(objects: Sequence[MovableObject], point: Sequence[float],
             continue
         if py < y0 - tolerance or py > y1 + tolerance:
             continue
+        strokes = getattr(obj, "hit_strokes", ()) or ()
+        if strokes and getattr(obj, "kind", "") == OVERLAY_SHAPE:
+            # 图形对象（原有表格 / 线条 / overlay 图形）只在线条笔画附近命中：
+            # 表格单元格内部的空白处不算命中，点空白不会选中 / 拖动整个表格
+            if not _near_strokes(strokes, px, py, tolerance + 0.75):
+                continue
         area = max(1e-6, (x1 - x0) * (y1 - y0))
         if getattr(obj, "source", "") in ORIG_SOURCES:
             if fallback is None or area <= fallback_area + 1e-9:
@@ -1082,11 +1418,37 @@ def hit_text_object(
     return best_overlay if best_overlay is not None else best_source
 
 
+def _segment_hits_box(seg: Sequence[float], bx0: float, by0: float, bx1: float, by1: float) -> bool:
+    """线段 ``(x0, y0, x1, y1)`` 是否与矩形相交（Liang-Barsky 裁剪）。"""
+    sx0, sy0, sx1, sy1 = float(seg[0]), float(seg[1]), float(seg[2]), float(seg[3])
+    dx, dy = sx1 - sx0, sy1 - sy0
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, sx0 - bx0), (dx, bx1 - sx0), (-dy, sy0 - by0), (dy, by1 - sy0)):
+        if abs(p) < 1e-12:
+            if q < 0:
+                return False
+            continue
+        r = q / p
+        if p < 0:
+            if r > t1:
+                return False
+            if r > t0:
+                t0 = r
+        else:
+            if r < t0:
+                return False
+            if r < t1:
+                t1 = r
+    return t0 <= t1
+
+
 def objects_in_rect(objects: Sequence[MovableObject], rect: Sequence[float]) -> list[MovableObject]:
     """返回与给定矩形（显示坐标）相交 / 接触的所有对象。
 
     零宽 / 零高的退化包围盒（例如原有页脚横线）没有面积，``Rect.intersects`` 会把
     它们当成空矩形而漏掉；这里统一用坐标区间重叠判断，保证线段状图形也能被框选。
+    图形对象（表格 / 线条）若带可命中笔画，则只有选框真正碰到某条笔画线时才被选中
+    （只框住表格内部的空白区域不会选中整张表）。
     """
     box = pymupdf.Rect(*[float(v) for v in rect[:4]]).normalize()
     if box.is_empty and box.width <= 0.0 and box.height <= 0.0:
@@ -1101,6 +1463,10 @@ def objects_in_rect(objects: Sequence[MovableObject], rect: Sequence[float]) -> 
         y0, y1 = min(y0, y1), max(y0, y1)
         if bx0 > x1 or bx1 < x0 or by0 > y1 or by1 < y0:
             continue
+        strokes = getattr(obj, "hit_strokes", ()) or ()
+        if strokes and getattr(obj, "kind", "") == OVERLAY_SHAPE:
+            if not any(_segment_hits_box(seg, bx0, by0, bx1, by1) for seg in strokes):
+                continue
         hits.append(obj)
     return hits
 
@@ -1337,14 +1703,26 @@ def _annot_on_page(page: pymupdf.Page, xref: int) -> pymupdf.Annot | None:
 # ======================================================================
 # 原有内容对象（原有文字行 / 原有图片）：定位、移动、删除
 # ======================================================================
-def find_source_text_line(doc: pymupdf.Document, obj: MovableObject) -> text_edit.TextLineInfo | None:
-    """按原有文字对象（``source == SOURCE_TEXT``）定位页面当前对应的文字行。"""
+def _info_lines(info: object) -> list[text_edit.TextLineInfo]:
+    """取文字信息包含的行列表（段落 → 各行；单行 → 自身）。"""
+    sub = getattr(info, "lines", None)
+    if sub:
+        return list(sub)
+    return [info] if info is not None else []
+
+
+def find_source_text_line(doc: pymupdf.Document, obj: MovableObject):
+    """按原有文字对象（``source == SOURCE_TEXT``）定位页面当前对应的文字（段落或行）。"""
     if obj is None or obj.source != SOURCE_TEXT:
         return None
     page = _safe_page(doc, obj.page_index)
     if page is None:
         return None
-    return text_edit.find_line(page, obj.text, to_base_rect(page, obj.rect), obj.page_index)
+    base = to_base_rect(page, obj.rect)
+    para = text_edit.find_paragraph(page, obj.text, base, obj.page_index)
+    if para is not None:
+        return para
+    return text_edit.find_line(page, obj.text, base, obj.page_index)
 
 
 def _tag_new_streams(
@@ -1372,15 +1750,31 @@ def _tag_new_streams(
             added.append(xref)
     if not added:
         return ""
-    primary = added[0]
-    if len(added) > 1:
-        # 多条新增流（例如多行文字）合并成一条，作为同一个对象移动 / 删除
+    # PyMuPDF 在已有内容的页面上写入新内容时，会额外在页首 / 新内容前插入只含
+    # ``q`` / ``Q`` 的图形状态包装流，真正的新内容流在它们之后。必须排除这些
+    # 包装流再合并：若把页首的 ``q`` 当作 primary，合并后的新内容会留在页面最前，
+    # 被原页面内容（如整页白底）盖住，表现为“拖动后文字消失但还能提取 / 编辑”。
+    content: list[int] = []
+    for xref in added:
         try:
-            merged = b"\n".join(bytes(doc.xref_stream(int(x)) or b"") for x in added)
+            body = bytes(doc.xref_stream(int(xref)) or b"").strip()
+        except Exception:  # noqa: BLE001
+            body = b""
+        if body in (b"q", b"Q"):
+            continue
+        content.append(xref)
+    if not content:
+        content = added
+    primary = content[0]
+    if len(content) > 1:
+        # 多条新增内容流（例如多行文字）合并成一条，作为同一个对象移动 / 删除；
+        # 包装流保持原位，合并流留在原页面内容之后（顶层显示）。
+        try:
+            merged = b"\n".join(bytes(doc.xref_stream(int(x)) or b"") for x in content)
             doc.update_stream(int(primary), merged)
         except Exception:  # noqa: BLE001
             return ""
-        drop = {int(x) for x in added[1:]}
+        drop = {int(x) for x in content[1:]}
         remaining = [x for x in content_xrefs(page) if int(x) not in drop]
         _set_page_contents(doc, page, remaining)
     return tag_overlay_stream(
@@ -1431,20 +1825,28 @@ def _write_replay_stream(
     return bool(oid)
 
 
+def _merge_replay_strokes(strokes: Sequence[text_edit.ReplayStroke]) -> text_edit.ReplayStroke:
+    """把多行重放流合并成一条（同一段落的多行作为一个对象写回）。"""
+    data = b"".join(stroke.data for stroke in strokes)
+    resources = tuple(sorted({name for stroke in strokes for name in stroke.resources}))
+    return text_edit.ReplayStroke(data=data, resources=resources)
+
+
 def _move_source_text(
     doc: pymupdf.Document, page: pymupdf.Page, obj: MovableObject, bdx: float, bdy: float
 ) -> bool:
-    """移动原有文字行：删原位置文字 → 新位置按原样貌重写 → 打 overlay 标记（可继续拖动）。
+    """移动原有文字（段落 / 行）：删原位置文字 → 新位置按原样貌重写 → 打 overlay 标记。
 
     重写优先级：
     1. **无损字形重放**（Identity-H 嵌入式字体）：复用原字体资源、按原始字形 id 与
-       基线坐标逐字写回，渲染与原文逐像素一致且毫秒级完成；
+       基线坐标逐字写回，渲染与原文逐像素一致且毫秒级完成（段落内各行逐行重放后合并）；
     2. **内置 / 未嵌入字体**：redaction 后补回原字体资源条目，直接用原资源名重写；
     3. 其余情况退回“嵌入全新系统字体”的通用重写路径。
     """
-    line = text_edit.find_line(page, obj.text, to_base_rect(page, obj.rect), obj.page_index)
-    if line is None:
+    info = find_source_text_line(doc, obj)
+    if info is None:
         return False
+    sub_lines = _info_lines(info)
     base = to_base_rect(page, obj.rect)
     new_base = pymupdf.Rect(base.x0 + bdx, base.y0 + bdy, base.x1 + bdx, base.y1 + bdy)
     extra = dict(
@@ -1453,31 +1855,41 @@ def _move_source_text(
         bold=False, italic=False, opacity=1.0,
     )
     label = f"文字：{_clip_label(obj.text)}"
-    # 1) 无损字形重放
-    stroke = text_edit.replay_text_lines(page, [line], [(bdx, bdy)])[0]
-    if stroke is not None:
+    # 1) 无损字形重放（段落：逐行重放后合并为一条流）
+    offsets = [(bdx, bdy) for _ in sub_lines]
+    strokes = text_edit.replay_text_lines(page, sub_lines, offsets)
+    if strokes and all(stroke is not None for stroke in strokes):
+        combined = _merge_replay_strokes([stroke for stroke in strokes if stroke is not None])
         snapshot = pdfres.snapshot_page_resources(doc, page)
-        if not text_edit.redact_text_lines(page, [line]):
+        if not text_edit.redact_text_lines(page, sub_lines):
             raise RuntimeError("移动原有文字失败：无法删除原位置文字")
-        _restore_font_resources(doc, page, snapshot, stroke.resources)
-        if not _write_replay_stream(doc, page, stroke, base_rect=new_base, obj=obj):
+        _restore_font_resources(doc, page, snapshot, combined.resources)
+        if not _write_replay_stream(doc, page, combined, base_rect=new_base, obj=obj):
             raise RuntimeError("移动原有文字失败：写入重放内容流失败")
         return True
     # 2) 内置 / 未嵌入字体：复用页面原字体资源
-    matched = text_edit.match_font_resource(page, line)
+    matched = text_edit.match_font_resource(page, sub_lines[0])
     if matched is not None and matched[1] in ("n/a", ""):
         snapshot = pdfres.snapshot_page_resources(doc, page)
-        if not text_edit.redact_text_lines(page, [line]):
+        if not text_edit.redact_text_lines(page, sub_lines):
             raise RuntimeError("移动原有文字失败：无法删除原位置文字")
         _restore_font_resources(doc, page, snapshot, {matched[0]})
-        added = text_edit.draw_text_line(page, line, bdx, bdy, fontname=matched[0])
+        added: list[int] = []
+        for sub in sub_lines:
+            added.extend(
+                text_edit.draw_text_line(page, sub, bdx, bdy, fontname=matched[0]) or []
+            )
         if not added:
             return False
         return bool(_tag_new_streams(
             doc, page, added, kind=OVERLAY_TEXT, rect_base=new_base, label=label, **extra
         ))
     # 3) 通用重写：嵌入全新字体资源（避免复用已被 subset_fonts 裁剪的旧子集）
-    added = text_edit.move_text_line(page, line, bdx, bdy, font_label=obj.font_label or None)
+    added = []
+    for sub in sub_lines:
+        added.extend(
+            text_edit.move_text_line(page, sub, bdx, bdy, font_label=obj.font_label or None) or []
+        )
     if not added:
         return False
     return bool(_tag_new_streams(
@@ -1923,6 +2335,33 @@ def _locate_shape_group(page: pymupdf.Page, obj: MovableObject
     return None
 
 
+def _replace_stream_keep_position(
+    doc: pymupdf.Document, page: pymupdf.Page, old_xref: int, new_xref: int
+) -> None:
+    """用新内容流替换旧流，并保持旧流在页面内容流列表中的绘制层级。
+
+    图形重绘（缩放）默认会把新流追加到页面末尾（最顶层）。若图形原本在底层
+    （如 adopt 后的背景色块 / 表格 / 横线），缩放后会突然盖到原有文字上面；
+    这里按旧流所在位置放回新流，保持图形原有层级（底层仍在底层、顶层仍在顶层）。
+    """
+    try:
+        old_id, new_id = int(old_xref), int(new_xref)
+        current = [int(x) for x in content_xrefs(page)]
+        if new_id not in current:
+            return
+        try:
+            position = current.index(old_id)
+        except ValueError:
+            return
+        remaining = [x for x in current if x not in (old_id, new_id)]
+        insert_at = min(max(position, 0), len(remaining))
+        ordered = remaining[:insert_at] + [new_id] + remaining[insert_at:]
+        if ordered != current:
+            _set_page_contents(doc, page, ordered)
+    except Exception:  # noqa: BLE001 - 层级调整失败不影响图形本身存在
+        return
+
+
 def _redraw_shape_group(
     doc: pymupdf.Document,
     page: pymupdf.Page,
@@ -2016,58 +2455,88 @@ def _adopt_page_group(
 
     if text_targets:
         all_lines = text_edit.extract_text_lines(page, page_index)
-        matched: list[tuple[MovableObject, text_edit.TextLineInfo, pymupdf.Rect]] = []
+        paragraphs = text_edit.paragraphs_from_lines(all_lines)
+        # 每个待转换文字对象 → (对象, 定位到的信息, 原 base 矩形, 段内各行)
+        matched: list[tuple[MovableObject, object, pymupdf.Rect, list[text_edit.TextLineInfo]]] = []
         for obj in text_targets:
             base = to_base_rect(page, obj.rect)
+            para = text_edit.find_paragraph_in(paragraphs, obj.text, base)
+            if para is not None:
+                matched.append((obj, para, base, list(para.lines)))
+                continue
             line = text_edit.find_line_in(all_lines, obj.text, base)
             if line is not None:
-                matched.append((obj, line, base))
+                matched.append((obj, line, base, [line]))
         if matched:
-            lines = [item[1] for item in matched]
-            strokes = text_edit.replay_text_lines(page, lines)
+            # 段落按行展开后统一批量删除 + 逐行无损重放（保持原字形逐像素一致）
+            flat_lines = [sub for item in matched for sub in item[3]]
+            flat_offsets = [(0.0, 0.0) for _ in flat_lines]
+            flat_strokes = text_edit.replay_text_lines(page, flat_lines, flat_offsets)
             entries = text_edit._font_entries(page)
-            reuse_name: list[str] = []
-            for index, item in enumerate(matched):
-                name = ""
-                if strokes[index] is None:
-                    found = text_edit.match_font_resource(page, item[1], entries)
-                    if found is not None and found[1] in ("n/a", ""):
-                        name = found[0]
-                reuse_name.append(name)
+            groups: list[tuple[MovableObject, object, pymupdf.Rect, list[text_edit.TextLineInfo],
+                               list[text_edit.ReplayStroke | None], list[str]]] = []
+            cursor = 0
+            for obj, info, base, sub_lines in matched:
+                count = len(sub_lines)
+                sub_strokes = flat_strokes[cursor:cursor + count]
+                reuse_name: list[str] = []
+                for sub, stroke in zip(sub_lines, sub_strokes):
+                    name = ""
+                    if stroke is None:
+                        found = text_edit.match_font_resource(page, sub, entries)
+                        if found is not None and found[1] in ("n/a", ""):
+                            name = found[0]
+                    reuse_name.append(name)
+                groups.append((obj, info, base, sub_lines, sub_strokes, reuse_name))
+                cursor += count
             needed: set[str] = set()
-            for index, stroke in enumerate(strokes):
-                if stroke is not None:
-                    needed.update(stroke.resources)
-                elif reuse_name[index]:
-                    needed.add(reuse_name[index])
+            for entry in groups:
+                for stroke, name in zip(entry[4], entry[5]):
+                    if stroke is not None:
+                        needed.update(stroke.resources)
+                    elif name:
+                        needed.add(name)
             snapshot = pdfres.snapshot_page_resources(doc, page) if needed else None
-            if not text_edit.redact_text_lines(page, lines, all_lines):
+            if not text_edit.redact_text_lines(page, flat_lines, all_lines):
                 raise RuntimeError("转换原有文字失败：无法删除原位置文字")
             if needed and snapshot is not None:
                 _restore_font_resources(doc, page, snapshot, needed)
             needs_subset = False
             converted: list[tuple[MovableObject, pymupdf.Rect]] = []
-            for index, (obj, line, base) in enumerate(matched):
+            for obj, info, base, sub_lines, sub_strokes, reuse_name in groups:
                 extra = dict(
                     text=obj.text, font_label=obj.font_label or "",
                     fontsize=float(obj.fontsize or 0.0), color=str(obj.color or ""),
                     bold=False, italic=False, opacity=1.0,
                 )
-                stroke = strokes[index]
                 ok = False
-                if stroke is not None:
-                    ok = _write_replay_stream(doc, page, stroke, base_rect=base, obj=obj)
-                else:
-                    added = text_edit.draw_text_line(
-                        page, line, 0.0, 0.0,
-                        font_label=obj.font_label or None,
-                        fontname=reuse_name[index] or None,
+                if sub_strokes and all(stroke is not None for stroke in sub_strokes):
+                    combined = _merge_replay_strokes(
+                        [stroke for stroke in sub_strokes if stroke is not None]
                     )
-                    if added and not reuse_name[index]:
+                    ok = _write_replay_stream(doc, page, combined, base_rect=base, obj=obj)
+                    if ok and len(sub_strokes) > 1:
+                        # 合并后的单条流替换掉被合并掉的流：_write_replay_stream 只挂一条流，
+                        # 无需额外清理（每行一条 replay stream 已合并在同一条 data 中）
+                        pass
+                else:
+                    added_all: list[int] = []
+                    any_new_font = False
+                    for sub, name in zip(sub_lines, reuse_name):
+                        added = text_edit.draw_text_line(
+                            page, sub, 0.0, 0.0,
+                            font_label=obj.font_label or None,
+                            fontname=name or None,
+                        )
+                        if added:
+                            added_all.extend(added)
+                            if not name:
+                                any_new_font = True
+                    if any_new_font:
                         needs_subset = True  # 走了“嵌入全新系统字体”的重写路径
-                    if added:
+                    if added_all:
                         ok = bool(_tag_new_streams(
-                            doc, page, added, kind=OVERLAY_TEXT, rect_base=base,
+                            doc, page, added_all, kind=OVERLAY_TEXT, rect_base=base,
                             label=f"文字：{_clip_label(obj.text)}", **extra,
                         ))
                 if not ok:
@@ -3426,6 +3895,14 @@ def _resize_overlay_shape(
     drawings = shape_data.get("drawings") if isinstance(shape_data, dict) else None
     if not isinstance(drawings, list) or not drawings:
         return False
+    # 旧版本保存的图形组可能带整页白底（归一化后占满整个组包围盒）：缩放重绘时
+    # 排除它，否则白底会按新包围盒盖住该区域内的原有文字。
+    drawings = [
+        d for d in drawings
+        if isinstance(d, dict) and not _is_normalized_background_drawing(d)
+    ]
+    if not drawings:
+        return False
     before = content_xrefs(page)
     if not _draw_shape_drawings(page, drawings, base_rect):
         return False
@@ -3452,12 +3929,15 @@ def _resize_overlay_shape(
     new_info["bbox"] = [round(float(base_rect.x0), 3), round(float(base_rect.y0), 3),
                         round(float(base_rect.x1), 3), round(float(base_rect.y1), 3)]
     new_info.pop("ob", None)
+    if isinstance(shape_data, dict):
+        cleaned = dict(shape_data)
+        cleaned["drawings"] = drawings
+        new_info["shape"] = cleaned
     try:
         doc.update_stream(int(new_xref), _marker_bytes(new_info) + core)
     except Exception:  # noqa: BLE001
         return False
-    remaining = [x for x in content_xrefs(page) if int(x) != int(obj.xref)]
-    _set_page_contents(doc, page, remaining)
+    _replace_stream_keep_position(doc, page, int(obj.xref), int(new_xref))
     return True
 
 

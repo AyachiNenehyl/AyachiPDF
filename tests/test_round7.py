@@ -757,7 +757,7 @@ class TestHitTextObjectCore:
 # ======================================================================
 class TestVersionAndDocs:
     def test_versions_match_1_6_0(self):
-        assert APP_VERSION == "1.6.1"
+        assert APP_VERSION == "2.0.2"
         assert APP_NAME == "AyachiPDF编辑器"
         assert APP_BRAND_LINE == "本软件由AyachiNenehyl制作"
 
@@ -774,7 +774,7 @@ class TestVersionAndDocs:
         assert os.path.isfile(note), "缺少 dist 使用说明"
         with open(note, encoding="utf-8") as handle:
             content = handle.read()
-        assert "1.6.1" in content
+        assert "2.0.2" in content
         for keyword in ("DOCX", "双击", "改文字"):
             assert keyword in content, f"使用说明缺少：{keyword}"
 

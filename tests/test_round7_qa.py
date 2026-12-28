@@ -492,9 +492,8 @@ class TestDoubleClickEditTextCore:
         undo_before = window.document.undo_depth
 
         points = [
-            ("空白", 450.0, 720.0),
             ("原有图片", 120.0, 340.0),
-            ("原有图形", 300.0, 340.0),
+            ("原有图形", 300.0, 300.0),
             ("矩形批注", 130.0, 530.0),
             ("独立便签", 420.0, 520.0),
         ]
@@ -518,6 +517,22 @@ class TestDoubleClickEditTextCore:
         settle(qapp)
         assert hooks.edit_text_calls == []
         assert window.document.undo_depth == undo_before
+
+        # 双击真正的空白处（v2.0.0 新功能）：弹出添加文字输入框并在双击位置写入文字
+        hooks.edit_text_calls.clear()
+        hooks.warns.clear()
+        hooks.errors.clear()
+        hooks.text_input = "双击空白添加的文字"
+        double_click(window, qapp, 450.0, 720.0)
+        settle(qapp)
+        assert window.document.undo_depth == undo_before + 1, "双击空白应添加文字并产生一步撤销"
+        assert "双击空白添加的文字" in squashed(window.document.page_text(0))
+        assert window.document.is_dirty is True
+        # 撤销后文档恢复原样
+        window.act_undo.trigger()
+        settle(qapp)
+        assert window.document.undo_depth == undo_before
+        assert window.document.to_bytes() == before_bytes
 
     def test_double_click_only_in_select_tool(self, qapp, window, hooks, workdir):
         """非选择工具下双击文字不触发改字（不干扰原工具语义）。"""
@@ -817,9 +832,10 @@ class TestDocxDropGui:
         assert window._center.currentWidget() is window._welcome
         assert sorted(os.listdir(workdir)) == ["损坏文件.docx"]
 
-    def test_drop_docx_when_dirty_and_cancel_produces_no_artifact(
+    def test_drop_docx_when_dirty_opens_new_tab_and_keeps_current(
         self, qapp, window, hooks, workdir
     ):
+        """v2.0.0 多开语义：当前文档有未保存修改时拖入 DOCX 不再替换 / 要求放弃，而是新开标签保留原文档。"""
         base = build_text_pdf(workdir, "dirty_base.pdf")
         assert open_path(qapp, window, base)
         # 制造未保存修改：文字工具插入新文字框
@@ -833,29 +849,25 @@ class TestDocxDropGui:
         assert window.document.undo_depth == 1
         dirty_bytes = window.document.to_bytes()
 
-        docx_path = build_docx(os.path.join(workdir, "不应转换.docx"))
-        pdf_path = os.path.join(workdir, "不应转换.pdf")
+        docx_path = build_docx(os.path.join(workdir, "新标签转换.docx"))
+        pdf_path = os.path.join(workdir, "新标签转换.pdf")
         hooks.ask_save = "cancel"
         hooks.ask_save_calls.clear()
         drop_paths(window, qapp, docx_path)
 
-        assert hooks.ask_save_calls, "当前文档有未保存修改时应先询问"
-        assert os.path.basename(base) in hooks.ask_save_calls[-1]
-        assert not os.path.exists(pdf_path), "用户取消放弃时不应产生转换产物"
-        assert window.document.path == os.path.abspath(base), "取消放弃时不应切换文档"
+        assert not hooks.ask_save_calls, "拖入新文件新开标签，不应要求放弃当前修改"
+        assert os.path.isfile(pdf_path), "应正常转换并打开"
+        assert window.document.path == os.path.abspath(pdf_path), "新转换的文档应在当前新标签"
+        assert window.document.is_dirty is False
+        assert window.document.undo_depth == 0
+        assert window._tab_bar.count() == 2
+        # 切回原标签：未保存修改原样保留
+        window._tab_bar.setCurrentIndex(0)
+        settle(qapp)
+        assert window.document.path == os.path.abspath(base)
         assert window.document.is_dirty is True
         assert window.document.undo_depth == 1
         assert window.document.to_bytes() == dirty_bytes
-        assert sorted(os.listdir(workdir)) == ["dirty_base.pdf", "不应转换.docx"]
-
-        # 选择“放弃”后同一 DOCX 应能正常转换并打开
-        hooks.ask_save = "discard"
-        drop_paths(window, qapp, docx_path)
-        assert os.path.isfile(pdf_path)
-        assert window.document.path == os.path.abspath(pdf_path)
-        assert window.document.is_dirty is False
-        assert window.document.undo_depth == 0
-        assert len(hooks.ask_save_calls) == 2
 
     def test_docx_conversion_shows_progress_status_and_wait_cursor(
         self, qapp, window, hooks, monkeypatch, workdir
@@ -1009,9 +1021,10 @@ class TestOpenEntryRouting:
         assert not window.document.is_open
         assert hooks.errors == []
 
-    def test_open_file_dialog_cancel_discard_skips_dialog_and_conversion(
+    def test_open_file_dialog_dirty_keeps_current_tab_and_opens_new_tab(
         self, qapp, window, hooks, monkeypatch, workdir
     ):
+        """v2.0.0 多开语义：当前文档有未保存修改时打开新文件不再替换当前标签，而是新开标签保留原文档。"""
         import pdf_editor.ui.main_window as mw_module
 
         base = build_text_pdf(workdir, "dialog_dirty.pdf")
@@ -1038,9 +1051,15 @@ class TestOpenEntryRouting:
         window.open_file_dialog()
         settle(qapp)
 
-        assert hooks.ask_save_calls, "有未保存修改时应先确认"
-        assert opened["count"] == 0, "用户取消放弃时不应继续弹文件选择框"
-        assert not os.path.exists(os.path.join(workdir, "对话框不转换.pdf"))
+        assert opened["count"] == 1, "有未保存修改也不应阻止打开新文件（原文档保留在原标签）"
+        assert not hooks.ask_save_calls, "新开标签保留当前文档，不应弹保存确认"
+        pdf_path = os.path.join(workdir, "对话框不转换.pdf")
+        assert os.path.exists(pdf_path)
+        assert window.document.path == os.path.abspath(pdf_path)
+        assert window._tab_bar.count() == 2
+        # 切回原标签：未保存修改仍在
+        window._tab_bar.setCurrentIndex(0)
+        settle(qapp)
         assert window.document.path == os.path.abspath(base)
         assert window.document.is_dirty is True
 
@@ -1141,8 +1160,8 @@ class TestWindowVersionAndStartup:
         from pdf_editor import APP_VERSION
 
         labels = " ".join(label.text() for label in window.findChildren(QLabel))
-        assert APP_VERSION == "1.6.1"
-        assert f"v{APP_VERSION}" in labels, "窗口内版本标识应与 APP_VERSION（1.6.1）一致"
+        assert APP_VERSION == "2.0.2"
+        assert f"v{APP_VERSION}" in labels, "窗口内版本标识应与 APP_VERSION（2.0.2）一致"
         assert "AyachiNenehyl" in labels, "窗口页脚不应丢失作者署名"
 
         hooks.about_shown = 0

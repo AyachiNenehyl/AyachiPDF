@@ -1289,7 +1289,7 @@ class TestSelectionInteractionGui:
         hooks.edit_text_calls.clear()
         hooks.edit_text_options = {"text": "不应该被写入"}
         canvas = window._page_view.canvas()
-        for x, y in ((360, 140), (360, 280), (130, 330)):
+        for x, y in ((360, 140), (360, 280), (130, 300)):
             QTest.mouseDClick(canvas, Qt.LeftButton, Qt.NoModifier,
                               canvas_point(window, 0, x, y))
             qapp.processEvents()
@@ -1946,6 +1946,143 @@ class TestOriginalShapesCore:
             doc.close()
 
 
+    def test_full_page_white_background_excluded_from_source_shapes(self):
+        """整页白底（DOCX 转 PDF 常见）不应被列为原有图形，也不进入图形组数据。"""
+        doc = pymupdf.open()
+        try:
+            page = doc.new_page(width=595, height=842)
+            page.draw_rect(page.rect, color=None, fill=(1, 1, 1))  # 整页白底
+            page.draw_rect(pymupdf.Rect(60, 100, 400, 300), color=(0.1, 0.1, 0.1), width=1.0)
+            page.draw_line((60, 160), (400, 160), color=(0.1, 0.1, 0.1), width=0.8)
+            page.insert_text((80, 140), "表格内文字", fontname="china-s", fontsize=12,
+                             color=(0, 0, 0))
+            groups = overlays._page_shape_groups(page)
+            assert len(groups) == 1, f"应只有表格一组图形：{[(tuple(g), len(d)) for g, d in groups]}"
+            group_box, drawings = groups[0]
+            assert _rect_close(group_box, (60, 100, 400, 300), 0.6), "组包围盒不应被整页白底撑成整页"
+            assert not any(
+                d.get("color") is None and tuple(d.get("fill") or ()) == (1.0, 1.0, 1.0)
+                for d in drawings
+            ), "整页白底不应进入图形组数据"
+            shapes = _source_shapes(doc)
+            assert len(shapes) == 1
+            assert _rect_close(shapes[0].rect, (60, 100, 400, 300), 0.6)
+            # 整页只有白底时应没有任何“原有图形”可选
+            only_bg = pymupdf.open()
+            try:
+                bg_page = only_bg.new_page(width=595, height=842)
+                bg_page.draw_rect(bg_page.rect, color=None, fill=(1, 1, 1))
+                bg_page.insert_text((80, 140), "只有背景", fontname="china-s", fontsize=12,
+                                    color=(0, 0, 0))
+                assert _source_shapes(only_bg) == []
+            finally:
+                only_bg.close()
+        finally:
+            doc.close()
+
+    def test_adopt_then_resize_table_shape_keeps_text_visible_and_layer(self):
+        """表格图形 adopt 后缩放：不得把白底/表格重绘到顶层盖住原有文字。
+
+        旧行为：缩放重绘把新内容流追加到页面末尾（最顶层）且保留了整页白底，
+        拖角放大后文字被按新包围盒重画的白色背景整片盖住（文字提取正常但看不见）。
+        """
+        doc = pymupdf.open()
+        try:
+            page = doc.new_page(width=595, height=842)
+            page.draw_rect(page.rect, color=None, fill=(1, 1, 1))  # 整页白底
+            page.draw_rect(pymupdf.Rect(60, 100, 400, 300), color=(0.1, 0.1, 0.1), width=1.0)
+            page.draw_line((60, 160), (400, 160), color=(0.1, 0.1, 0.1), width=0.8)
+            page.draw_line((220, 100), (220, 300), color=(0.1, 0.1, 0.1), width=0.8)
+            page.insert_text((80, 136), "表格内文字ABC", fontname="china-s", fontsize=13,
+                             color=(0, 0, 0))
+            text_box = pymupdf.Rect(76, 112, 215, 142)
+            before_ink = _nonwhite(page, text_box)
+            assert before_ink > 80, "初始文字应可见"
+
+            shape = _source_shapes(doc)[0]
+            mapping = overlays.adopt_source_objects(doc, [shape])
+            adopted = mapping[shape.key]
+            page = doc[0]
+            assert _nonwhite(page, text_box) > 80, "adopt 后文字应仍可见"
+
+            # 拖右下角放大（表格线按新包围盒展开；旧 bug 下白色背景盖住正文区域）
+            assert overlays.resize_object(doc, adopted, (60, 100, 480, 400)) is True
+            page = doc[0]
+            assert _nonwhite(page, text_box) == before_ink, \
+                "缩放表格图形后原有文字被覆盖 / 消失"
+            assert len(page.search_for("表格内文字ABC")) == 1
+            # 缩放重绘保持原有层级：图形流仍在页面内容流最前面（底层）
+            resized = [o for o in overlays.list_movable_objects(doc, 0)
+                       if o.kind == overlays.OVERLAY_SHAPE][0]
+            contents = [int(x) for x in page.get_contents()]
+            assert contents.index(int(resized.xref)) == 0, \
+                f"缩放后图形层级跳到顶层：{contents}"
+            info, _ = overlays.split_stream(doc.xref_stream(int(resized.xref)))
+            assert not any(overlays._is_normalized_background_drawing(d)
+                           for d in info["shape"]["drawings"]), "缩放后的图形标记不应保留白底"
+        finally:
+            doc.close()
+
+    def test_move_original_shape_with_white_bg_does_not_cover_text(self):
+        """直接拖动带整页白底的原有图形到文字上方：白底不得跟随图形遮住文字。"""
+        doc = pymupdf.open()
+        try:
+            page = doc.new_page(width=595, height=842)
+            page.draw_rect(page.rect, color=None, fill=(1, 1, 1))
+            page.draw_rect(pymupdf.Rect(60, 100, 400, 220), color=(0.1, 0.1, 0.1), width=1.0)
+            page.draw_line((60, 160), (400, 160), color=(0.1, 0.1, 0.1), width=0.8)
+            page.insert_text((80, 260), "下方文字XYZ", fontname="china-s", fontsize=14,
+                             color=(0.05, 0.05, 0.05))
+            text_box = pymupdf.Rect(76, 240, 215, 270)
+            before_ink = _nonwhite(page, text_box)
+            assert before_ink > 80
+            shape = _source_shapes(doc)[0]
+            # 向下移动 160pt：图形框（含内部横线）罩到文字区域上方；文字区域在两条横线之间
+            assert overlays.move_objects(doc, [shape], 0.0, 160.0) == 1
+            page = doc[0]
+            assert _nonwhite(page, text_box) >= before_ink, \
+                "拖动带白底的原有图形后文字被白色背景盖住"
+            assert len(page.search_for("下方文字XYZ")) == 1
+        finally:
+            doc.close()
+
+    def test_resize_legacy_shape_drops_saved_white_background(self):
+        """兼容旧版已保存的损坏图形：标记里的整页白底在再次缩放时被剔除并恢复文字。"""
+        doc = pymupdf.open()
+        try:
+            page = doc.new_page(width=595, height=842)
+            page.draw_rect(page.rect, color=None, fill=(1, 1, 1))
+            page.draw_rect(pymupdf.Rect(60, 100, 400, 300), color=(0.1, 0.1, 0.1), width=1.0)
+            page.draw_line((60, 160), (400, 160), color=(0.1, 0.1, 0.1), width=0.8)
+            page.insert_text((80, 136), "旧文档文字", fontname="china-s", fontsize=13,
+                             color=(0, 0, 0))
+            raw = list(page.get_drawings())
+            full = pymupdf.Rect(0, 0, 595, 842)
+            # 复现旧版保存结果：归一化数据里包含整页白底，重绘流追加在页面末尾（顶层）
+            assert overlays._redraw_shape_group(doc, page, raw, full, full, label="图形")
+            page = doc[0]
+            ovs = [o for o in overlays.list_movable_objects(doc, 0)
+                   if o.kind == overlays.OVERLAY_SHAPE]
+            assert len(ovs) == 1
+            info, _ = overlays.split_stream(doc.xref_stream(int(ovs[0].xref)))
+            assert any(overlays._is_normalized_background_drawing(d)
+                       for d in info["shape"]["drawings"])
+            text_box = pymupdf.Rect(76, 112, 210, 142)
+            assert _nonwhite(page, text_box) == 0, "旧版白底应复现盖住文字的现象"
+            # 再次缩放该图形：自动剔除白底并按原层级重绘，文字恢复可见
+            assert overlays.resize_object(doc, ovs[0], (0, 0, 595, 842)) is True
+            page = doc[0]
+            assert _nonwhite(page, text_box) > 80, "旧文档再次缩放后文字仍被白底遮挡"
+            assert len(page.search_for("旧文档文字")) == 1
+            refreshed = [o for o in overlays.list_movable_objects(doc, 0)
+                         if o.kind == overlays.OVERLAY_SHAPE][0]
+            info2, _ = overlays.split_stream(doc.xref_stream(int(refreshed.xref)))
+            assert not any(overlays._is_normalized_background_drawing(d)
+                           for d in info2["shape"]["drawings"])
+        finally:
+            doc.close()
+
+
 class TestOriginalShapesGui:
     def test_click_select_shape_status_properties_layers_and_hit_priority(
         self, qapp, window, workdir
@@ -1960,8 +2097,13 @@ class TestOriginalShapesGui:
         assert window._selected_objects[0].source == overlays.SOURCE_TEXT
         assert "表格内文字" in window._selected_objects[0].text
 
-        # 点击表格空白区域：选中整组“原有图形：表格”
+        # 点击表格单元格内部空白：不再选中整组表格（需求4）
         click_canvas(window, 0, 350, 650)
+        assert window._selected_objects == []
+        assert window._layers.count() == 0
+
+        # 点击表格线条：选中整组“原有图形：表格”
+        click_canvas(window, 0, 350, 633)
         assert len(window._selected_objects) == 1
         shape = window._selected_objects[0]
         assert shape.source == overlays.SOURCE_SHAPE and shape.kind == overlays.OVERLAY_SHAPE
@@ -1987,7 +2129,7 @@ class TestOriginalShapesGui:
     ):
         assert open_path(qapp, window, _make_round6_pdf(workdir))
         select_tool(window, qapp)
-        click_canvas(window, 0, 350, 650)
+        click_canvas(window, 0, 350, 633)
         shape = window._selected_objects[0]
         assert shape.source == overlays.SOURCE_SHAPE and "表格" in shape.label
         original_rect = tuple(float(v) for v in shape.rect)
@@ -1995,8 +2137,8 @@ class TestOriginalShapesGui:
 
         # 拖动整个表格：+60/+50（表格 bbox 到 460,750 页内）
         canvas = window._page_view.canvas()
-        start = canvas_point(window, 0, 350, 650)
-        end = canvas_point(window, 0, 410, 700)
+        start = canvas_point(window, 0, 350, 633)
+        end = canvas_point(window, 0, 410, 683)
         _drain_events()
         press_point(canvas, start)
         for i in range(1, 7):
@@ -2106,7 +2248,7 @@ class TestOriginalShapesGui:
     def test_delete_original_shape_via_gui_and_undo(self, qapp, window, workdir):
         assert open_path(qapp, window, _make_round6_pdf(workdir))
         select_tool(window, qapp)
-        click_canvas(window, 0, 350, 650)
+        click_canvas(window, 0, 350, 633)
         shape = window._selected_objects[0]
         assert shape.source == overlays.SOURCE_SHAPE and "表格" in shape.label
         bytes_before = bytes(window.document.render_page(0, 1.0).samples)

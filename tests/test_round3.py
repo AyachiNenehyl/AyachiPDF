@@ -558,10 +558,12 @@ class TestLiveEditSemantics:
 # ======================================================================
 class TestGuiObjectSelection:
     def test_click_selects_overlay_and_status(self, qapp, window, hooks):
-        """插入文字后（不自动切工具），用“选择”工具点击可选中并显示橙色选中框信息。"""
+        """插入文字后自动切回“选择”工具，点击新文字可选中并显示橙色选中框信息。"""
         assert open_path(qapp, window, SAMPLE_ZH)
         insert_text(window, hooks, qapp, 90, 500)
-        assert window._tool == "text", "插入文字后不应自动切换工具"
+        assert window._tool == "select", "文字工具插入成功后应自动切回选择工具"
+        assert window._tool_actions["select"].isChecked()
+        assert "添加文字" in window._status_label.text(), "状态栏应保留添加文字的结果提示"
         assert "选择" in window._status_label.text(), "状态栏应提示可用“选择”工具拖动 / 框选 / 删除"
         assert window._annotations.count() == 0, "文字写入内容流，不应出现在批注面板"
         assert window._selected_objects == []

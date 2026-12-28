@@ -6,7 +6,7 @@
 """
 
 APP_NAME = "AyachiPDF编辑器"
-APP_VERSION = "1.6.1"
+APP_VERSION = "2.0.2"
 APP_ORG = "AyachiNenehyl"
 APP_AUTHOR = "AyachiNenehyl"
 APP_BRAND_LINE = "本软件由AyachiNenehyl制作"

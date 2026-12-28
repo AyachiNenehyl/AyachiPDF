@@ -169,7 +169,11 @@ def make_one_line_doc(workdir: str, name: str = "one_line.pdf") -> str:
 
 def make_added_boxes(workdir: str, name: str, spacing: float,
                      fontsize: float = 12.0, color=(0.0, 0.0, 0.0)) -> str:
-    """用本软件自己的 ``add_text_box`` 写 3 行文字（字体资源各不相同、basefont 同名）。"""
+    """用本软件自己的 ``add_text_box`` 写 3 行文字（字体资源各不相同、basefont 同名）。
+
+    v2.0.0 起相邻行会按自然段合并；这里给每行加 ``1.`` / ``2.`` / ``3.`` 编号前缀，
+    使三行虽紧贴（行距 9~13pt）仍各自独立成段，用于验证“只操作其中一段不误伤邻段”。
+    """
     path = os.path.join(workdir, name)
     doc = pymupdf.open()
     page = doc.new_page(width=420, height=595)
@@ -177,7 +181,7 @@ def make_added_boxes(workdir: str, name: str, spacing: float,
     for index, text in enumerate(("紧贴行第一行AAAA", "紧贴行第二行BBBB", "隔开第三行CCCC")):
         top = base_y + index * spacing - fontsize
         ok = annotations.add_text_box(
-            page, pymupdf.Rect(60, top, 380, top + fontsize * 1.35), text,
+            page, pymupdf.Rect(60, top, 380, top + fontsize * 1.35), f"{index + 1}.{text}",
             font_label="微软雅黑", fontsize=fontsize, color=color,
         )
         assert ok, "测试基准：add_text_box 写入失败"
@@ -582,10 +586,10 @@ class TestRedactAdjacentLines:
 
             shot0 = Shot(page)
             neighbours = {ln.text: int_clip(ln.bbox) for ln in lines
-                          if not ln.text.startswith("紧贴行第二行")}
+                          if "紧贴行第二行" not in ln.text}
             ink_before = {t: ink_count(shot0.region(c)[2]) for t, c in neighbours.items()}
 
-            middle = [o for o in source_texts(doc) if o.text.startswith("紧贴行第二行")][0]
+            middle = [o for o in source_texts(doc) if "紧贴行第二行" in o.text][0]
             with doc.edit() as edited:
                 assert overlays.delete_objects(edited, [middle]) == 1
             page = doc.page(0)
@@ -609,10 +613,10 @@ class TestRedactAdjacentLines:
             page = doc.page(0)
             lines = text_edit.extract_text_lines(page, 0)
             shot0 = Shot(page)
-            keep = {ln.text: int_clip(ln.bbox) for ln in lines if not ln.text.startswith("紧贴行第二行")}
+            keep = {ln.text: int_clip(ln.bbox) for ln in lines if "紧贴行第二行" not in ln.text}
             ink_before = {t: ink_count(shot0.region(c)[2]) for t, c in keep.items()}
 
-            target = [o for o in source_texts(doc) if o.text.startswith("紧贴行第二行")][0]
+            target = [o for o in source_texts(doc) if "紧贴行第二行" in o.text][0]
             dest = find_blank_shift(shot0, int_clip(target.rect), page.rect, ((0, 120), (0, 150), (0, 90)))
             assert dest is not None, "测试基准：找不到空白目标区"
             with doc.edit() as edited:
@@ -667,7 +671,7 @@ class TestRedactAdjacentLines:
         doc = PdfDocument()
         doc.open(path)
         try:
-            target = [o for o in source_texts(doc) if o.text.startswith("紧贴行第一行")][0]
+            target = [o for o in source_texts(doc) if "紧贴行第一行" in o.text][0]
             with doc.edit() as edited:
                 overlays.move_objects(edited, [target], 0.0, -40.0)
             text = "".join(doc.page(0).get_text().split())
@@ -827,6 +831,7 @@ class TestProtectMarkedStreamsRollback:
             before_bytes = doc.to_bytes()
             depth_before = doc.undo_depth
             dirty_before = doc.is_dirty
+            baseline_sources = len(source_texts(doc))
             targets = source_texts(doc)[:3]
             assert len(targets) == 3
 
@@ -850,7 +855,7 @@ class TestProtectMarkedStreamsRollback:
             movables = overlay_movables(doc)
             assert len(movables) == 1 and movables[0].text == "新建 overlay 文字", \
                 f"{attr} 失败后 overlay 对象损坏：{[(o.source, o.text) for o in movables]}"
-            assert len(source_texts(doc)) == 28, f"{attr} 失败后原有文字数量变了"
+            assert len(source_texts(doc)) == baseline_sources, f"{attr} 失败后原有文字对象数量变了"
             text = "".join(doc.page(0).get_text().split())
             assert "示例报告∙第1页" in text and "第1章" in text
 
@@ -946,29 +951,32 @@ class TestReturnToOriginThreshold:
 # ======================================================================
 class TestRoundTwoPerformance:
     def test_full_page_adopt_and_repeated_moves_are_fast(self, workdir):
-        """整页 28 行批量转换 + 20 次连续 move 的耗时（R1 回归护栏）。"""
+        """整页原有文字（28 行合并为 27 个自然段）批量转换 + 20 次连续 move 的耗时。
+
+        R1 回归护栏（v2.0.0 起对象粒度由“行”改为“自然段”）。
+        """
         path = copy_file(workdir, "perf_sample.pdf")
         doc = PdfDocument()
         doc.open(path)
         try:
             targets = source_texts(doc)
-            assert len(targets) == 28
+            assert len(targets) == 27, "样例页 28 行文字应按自然段合并为 27 个对象"
             start = time.perf_counter()
             with doc.edit() as edited:
                 mapping = overlays.adopt_source_objects(edited, targets)
             adopt_cost = time.perf_counter() - start
-            assert len(mapping) == 28
-            assert adopt_cost < 1.0, f"整页 28 行批量转换过慢：{adopt_cost:.3f}s"
+            assert len(mapping) == 27
+            assert adopt_cost < 1.0, f"整页 27 段批量转换过慢：{adopt_cost:.3f}s"
 
             movables = overlay_movables(doc)
-            assert len(movables) == 28
+            assert len(movables) == 27
             start = time.perf_counter()
             for index in range(20):
                 step = 1.0 if index % 2 == 0 else -1.0
-                assert overlays.move_objects(doc.doc, movables, 0.0, step) == 28
+                assert overlays.move_objects(doc.doc, movables, 0.0, step) == 27
                 movables = overlay_movables(doc)
             move_cost = time.perf_counter() - start
-            assert move_cost < 1.5, f"20 次连续 move（28 对象）过慢：{move_cost:.3f}s"
+            assert move_cost < 1.5, f"20 次连续 move（27 对象）过慢：{move_cost:.3f}s"
         finally:
             doc.close()
 
@@ -1078,11 +1086,12 @@ class TestGuiRollbackAndPerformance:
         assert left == [], "转换成功后原位置的原有文字对象不应还在"
 
     def test_gui_full_page_select_and_drag_is_responsive(self, qapp, gui_window, hooks):
-        """整页 28 行原有文字框选后一次拖动：耗时有界、状态正确、可撤销。
+        """整页原有文字（27 个自然段）框选后一次拖动：耗时有界、状态正确、可撤销。
 
         第 6 轮起：样例页顶部色块是可被选中的原有图形，框选起点需落在其下方空白处；
-        框选覆盖 27 行文字 + 2 个原有图形组（表格 / 页脚线），再 Shift 点击标题行补回
-        第 28 行文字；一次拖动会把选中的文字与图形一并转换为 overlay。
+        v2.0.0 起文字按自然段合并：框选覆盖 26 段文字 + 2 个原有图形组（表格 / 页脚线），
+        再 Shift 点击标题段补回页眉，共 27 段文字；一次拖动会把选中的文字与图形一并
+        转换为 overlay。
         """
         window = gui_window
         drag_canvas(window, 0, 10, 70, 585, 835, steps=4)
@@ -1096,8 +1105,8 @@ class TestGuiRollbackAndPerformance:
         selected = list(window._selected_objects)
         texts = [o for o in selected if o.source == overlays.SOURCE_TEXT]
         shapes = [o for o in selected if o.source == overlays.SOURCE_SHAPE]
-        assert len(texts) == 28, f"框选应选中 28 行原有文字，实际 {len(texts)}"
-        assert len(shapes) == 2 and len(selected) == 30
+        assert len(texts) == 27, f"框选应选中 27 个原有文字自然段，实际 {len(texts)}"
+        assert len(shapes) == 2 and len(selected) == 29
         assert {o.source for o in selected} == {overlays.SOURCE_TEXT, overlays.SOURCE_SHAPE}
         before_bytes = window.document.to_bytes()
         depth = window.document.undo_depth
@@ -1109,13 +1118,13 @@ class TestGuiRollbackAndPerformance:
         drag_canvas(window, 0, cx, cy, cx + 10, cy + 20, steps=10)
         settle(qapp)
         elapsed = time.perf_counter() - start
-        assert elapsed < 4.0, f"28 行整页拖动耗时过长：{elapsed:.2f}s"
+        assert elapsed < 4.0, f"27 段整页拖动耗时过长：{elapsed:.2f}s"
         assert window.document.undo_depth == depth + 1, "一次拖动应只占一步撤销"
-        assert len(overlay_movables(window.document)) == 30
-        assert source_texts(window.document) == [], "转换后不应再有 28 个原有文字对象"
+        assert len(overlay_movables(window.document)) == 29
+        assert source_texts(window.document) == [], "转换后不应再有 27 个原有文字对象"
         assert window.document.is_dirty is True
 
         window.undo()
         settle(qapp)
         assert window.document.to_bytes() == before_bytes, "整页拖动撤销后字节未还原"
-        assert len(source_texts(window.document)) == 28
+        assert len(source_texts(window.document)) == 27
